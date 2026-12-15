@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Sonance Studio — Voice, MP3 Analysis & Background Music</title>
+    <meta
+      name="description"
+      content="Audio understanding, expressive text-to-speech, background music generation, and semantic audio matching studio."
+    />
+    <meta property="og:title" content="Sonance Studio — Voice, MP3 Analysis & Background Music" />
+    <meta
+      property="og:description"
+      content="Audio understanding, expressive text-to-speech, background music generation, and semantic audio matching studio."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600;12..96,700&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        function ensureWritableFetch(target) {
+          if (!target) return;
+          try {
+            var ownDesc = Object.getOwnPropertyDescriptor(target, "fetch");
+            var proto = typeof Window !== "undefined" ? Window.prototype : null;
+            var protoDesc = proto ? Object.getOwnPropertyDescriptor(proto, "fetch") : null;
+            if (
+              (ownDesc && ownDesc.get && !ownDesc.set && ownDesc.configurable) ||
+              (!ownDesc && protoDesc && protoDesc.get && !protoDesc.set)
+            ) {
+              var currentFetch = target.fetch;
+              if (typeof currentFetch === "function") {
+                Object.defineProperty(target, "fetch", {
+                  configurable: true,
+                  enumerable: true,
+                  writable: true,
+                  value: currentFetch,
+                });
+              }
+            }
+          } catch (_err) {}
+        }
+
+        ensureWritableFetch(typeof window !== "undefined" ? window : null);
+        ensureWritableFetch(typeof globalThis !== "undefined" ? globalThis : null);
+
+        if (typeof window !== "undefined" && window.addEventListener) {
+          window.addEventListener(
+            "error",
+            function (event) {
+              var src = (event && event.filename) || "";
+              var stack = (event && event.error && event.error.stack) || "";
+              if (
+                src.indexOf("chrome-extension://") === 0 ||
+                src.indexOf("moz-extension://") === 0 ||
+                stack.indexOf("chrome-extension://") !== -1 ||
+                stack.indexOf("moz-extension://") !== -1
+              ) {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+              }
+            },
+            true
+          );
+
+          window.addEventListener(
+            "unhandledrejection",
+            function (event) {
+              var reason = event && event.reason;
+              var stack = (reason && reason.stack) || String(reason || "");
+              if (
+                stack.indexOf("chrome-extension://") !== -1 ||
+                stack.indexOf("moz-extension://") !== -1
+              ) {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+              }
+            },
+            true
+          );
+        }
+      })();
+    </script>
+  </head>
+  <body class="bg-[#FAFAFA] text-[#09090B] antialiased selection:bg-[#09090B] selection:text-white">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

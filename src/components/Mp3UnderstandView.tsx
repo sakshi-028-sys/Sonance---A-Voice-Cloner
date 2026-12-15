@@ -1,0 +1,459 @@
+import { useRef, useState } from "react";
+import {
+  AudioLines,
+  Copy,
+  Check,
+  Mic,
+  Music,
+  Search,
+  Sliders,
+  Square,
+  Upload,
+  Volume2,
+} from "lucide-react";
+import type { AudioAnalysisResult, LibraryItem } from "../types/studio";
+import { fileToBase64, formatDuration } from "../utils/audioStorage";
+import { decodeAudioDataUrl } from "../utils/audioMixer";
+import { WaveformPlayer } from "./WaveformPlayer";
+
+interface Mp3UnderstandViewProps {
+  onAddLibraryItem: (item: LibraryItem, audioDataUrl?: string) => Promise<void>;
+  onSendToMusic: (prompt: string, bpm?: number) => void;
+  onSendToMixerVoice: (itemId: string) => void;
+  onSearchWithItem: (item: LibraryItem, audioDataUrl: string) => void;
+  onSendToVoiceStyleClone: (media: {
+    base64: string;
+    dataUrl: string;
+    mimeType: string;
+    fileName: string;
+    transcriptHint?: string;
+    analysisHint?: {
+      title?: string;
+      mood?: string;
+      energyLevel?: string;
+      speechCadence?: string;
+      keyTextures?: string;
+    };
+  }) => void;
+}
+
+export function Mp3UnderstandView({
+  onAddLibraryItem,
+  onSendToMusic,
+  onSendToMixerVoice,
+  onSearchWithItem,
+  onSendToVoiceStyleClone,
+}: Mp3UnderstandViewProps) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+
+  const [fileName, setFileName] = useState<string>("");
+  const [mimeType, setMimeType] = useState<string>("audio/mpeg");
+  const [audioDataUrl, setAudioDataUrl] = useState<string>("");
+  const [audioBase64, setAudioBase64] = useState<string>("");
+  const [durationSec, setDurationSec] = useState<number>(0);
+
+  const [isRecording, setIsRecording] = useState(false);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [error, setError] = useState<string>("");
+  const [copied, setCopied] = useState(false);
+
+  const [transcript, setTranscript] = useState<string>("");
+  const [analysis, setAnalysis] = useState<AudioAnalysisResult | null>(null);
+  const [savedItem, setSavedItem] = useState<LibraryItem | null>(null);
+
+  const isVideoFile = mimeType.startsWith("video/") || fileName.toLowerCase().endsWith(".mp4");
+
+  const loadBlob = async (file: Blob, name: string, mime: string) => {
+    setError("");
+    setAnalysis(null);
+    setTranscript("");
+    setSavedItem(null);
+
+    const { base64, dataUrl } = await fileToBase64(file);
+    setFileName(name);
+    setMimeType(mime || (name.toLowerCase().endsWith(".mp4") ? "video/mp4" : "audio/mpeg"));
+    setAudioBase64(base64);
+    setAudioDataUrl(dataUrl);
+
+    try {
+      const decoded = await decodeAudioDataUrl(dataUrl);
+      setDurationSec(decoded.duration);
+    } catch {
+      setDurationSec(0);
+    }
+  };
+
+  const handleFileChange = async (file?: File) => {
+    if (!file) return;
+    if (file.size > 40 * 1024 * 1024) {
+      setError("Please select an MP3 or MP4 file under 40 MB.");
+      return;
+    }
+    await loadBlob(file, file.name, file.type || "audio/mpeg");
+  };
+
+  const toggleRecording = async () => {
+    if (isRecording) {
+      mediaRecorderRef.current?.stop();
+      setIsRecording(false);
+      return;
+    }
+    setError("");
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      chunksRef.current = [];
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) chunksRef.current.push(e.data);
+      };
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(chunksRef.current, { type: recorder.mimeType || "audio/webm" });
+        await loadBlob(
+          blob,
+          `mic-recording-${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }).replace(/[:\s]/g, "-")}.webm`,
+          recorder.mimeType || "audio/webm"
+        );
+      };
+      recorder.start();
+      mediaRecorderRef.current = recorder;
+      setIsRecording(true);
+    } catch {
+      setError("Microphone access was denied or unavailable in this browser.");
+    }
+  };
+
+  const handleAnalyze = async () => {
+    if (!audioBase64) return;
+    setIsAnalyzing(true);
+    setError("");
+    try {
+      const res = await fetch("/api/audio/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          audioBase64,
+          mimeType,
+          fileName,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to analyze media file.");
+      }
+
+      setTranscript(data.transcript || "");
+      setAnalysis(data.analysis);
+
+      const newItem: LibraryItem = {
+        id: `upload-${Date.now()}`,
+        kind: "uploaded",
+        title: data.analysis?.title || fileName || "Analyzed Media",
+        subtitle: `${data.analysis?.audioCategory || "Audio"} · ${data.analysis?.mood || "Analyzed"}`,
+        promptOrTranscript:
+          data.transcript && !data.transcript.includes("No speech")
+            ? data.transcript
+            : data.analysis?.summary || fileName,
+        tags: data.analysis?.tags || [],
+        createdAt: Date.now(),
+        durationSec,
+        mimeType,
+        hasAudio: true,
+        bpm: data.analysis?.estimatedBpm,
+        mood: data.analysis?.mood,
+        analysis: data.analysis,
+        embedding: data.embedding || [],
+      };
+
+      await onAddLibraryItem(newItem, audioDataUrl);
+      setSavedItem(newItem);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Media analysis failed.");
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
+
+  const copyTranscript = () => {
+    if (!transcript) return;
+    navigator.clipboard?.writeText(transcript);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
+  };
+
+  return (
+    <div className="space-y-8">
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-zinc-200 pb-6">
+        <div>
+          <h1 className="text-2xl md:text-3xl font-semibold tracking-tight text-zinc-950">
+            Understand MP3 & MP4 Files
+          </h1>
+          <p className="text-sm text-zinc-600 mt-1.5 max-w-2xl">
+            Upload an MP3 or MP4 file (or record live) to extract transcription, vocal style, tempo, and a tailored background music blueprint.
+          </p>
+        </div>
+        <div className="flex items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={toggleRecording}
+            className={`inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              isRecording
+                ? "bg-red-600 text-white border-red-600 hover:bg-red-700"
+                : "bg-white text-zinc-800 border-zinc-200 hover:bg-zinc-50"
+            }`}
+          >
+            {isRecording ? <Square className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+            {isRecording ? "Stop Recording" : "Record Mic"}
+          </button>
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-zinc-950 hover:bg-zinc-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Upload className="w-4 h-4" />
+            Choose MP3 / MP4
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="audio/*,video/mp4,video/webm,video/quicktime,.mp3,.mp4,.wav,.m4a,.ogg,.webm,.mov"
+            className="hidden"
+            onChange={(e) => handleFileChange(e.target.files?.[0])}
+          />
+        </div>
+      </div>
+
+      {!audioDataUrl ? (
+        <div
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => {
+            e.preventDefault();
+            handleFileChange(e.dataTransfer.files?.[0]);
+          }}
+          className="border border-dashed border-zinc-300 bg-white rounded-xl p-12 text-center hover:border-zinc-400 transition-colors"
+        >
+          <div className="w-12 h-12 rounded-xl bg-zinc-100 text-zinc-700 flex items-center justify-center mx-auto mb-4">
+            <AudioLines className="w-6 h-6" />
+          </div>
+          <h2 className="text-base font-semibold text-zinc-950">
+            Drop an MP3, MP4, WAV, or M4A file here
+          </h2>
+          <p className="text-sm text-zinc-500 mt-1 max-w-md mx-auto">
+            Analyze speech transcripts, vocal cadence, and mood, then clone the delivery style for new scripts or generate matching background music.
+          </p>
+          <div className="mt-6 flex items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="px-4 py-2 text-sm font-medium text-white bg-zinc-950 hover:bg-zinc-800 rounded-lg transition-colors cursor-pointer"
+            >
+              Browse Media File
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <div className="lg:col-span-8 space-y-3">
+              {isVideoFile ? (
+                <div className="border border-zinc-200 bg-white rounded-xl p-4 space-y-3">
+                  <div className="flex items-center justify-between text-xs text-zinc-500">
+                    <span className="font-semibold text-zinc-950 text-sm truncate">{fileName}</span>
+                    <span>
+                      {mimeType} {durationSec ? `· ${formatDuration(durationSec)}` : ""}
+                    </span>
+                  </div>
+                  <video
+                    src={audioDataUrl}
+                    controls
+                    className="w-full max-h-64 rounded-lg bg-zinc-950"
+                  />
+                </div>
+              ) : (
+                <WaveformPlayer
+                  audioDataUrl={audioDataUrl}
+                  title={fileName || "Uploaded Audio"}
+                  meta={`${mimeType} · ${durationSec ? formatDuration(durationSec) : "Ready to analyze"}`}
+                  downloadName={fileName || "audio.mp3"}
+                />
+              )}
+            </div>
+
+            <div className="lg:col-span-4 border border-zinc-200 bg-white rounded-xl p-4 flex flex-col justify-between gap-3">
+              <div>
+                <div className="text-xs font-medium text-zinc-500">Audio & Style Intelligence</div>
+                <div className="text-sm font-semibold text-zinc-950 mt-0.5">
+                  Analyze transcript or clone delivery style
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isAnalyzing}
+                onClick={handleAnalyze}
+                className="w-full py-2.5 px-4 text-sm font-medium text-white bg-orange-600 hover:bg-orange-700 disabled:opacity-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+              >
+                {isAnalyzing ? "Analyzing File..." : analysis ? "Re-Analyze File" : "Analyze File"}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onSendToVoiceStyleClone({
+                    base64: audioBase64,
+                    dataUrl: audioDataUrl,
+                    mimeType,
+                    fileName,
+                    transcriptHint:
+                      transcript && !transcript.includes("No speech") ? transcript : undefined,
+                    analysisHint: analysis
+                      ? {
+                          title: analysis.title,
+                          mood: analysis.mood,
+                          energyLevel: analysis.energyLevel,
+                          speechCadence: analysis.speechCadence,
+                          keyTextures: analysis.keyTextures,
+                        }
+                      : undefined,
+                  })
+                }
+                className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 text-sm font-medium text-zinc-950 bg-zinc-100 hover:bg-zinc-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Volume2 className="w-4 h-4" />
+                Clone Delivery Style to New Script
+              </button>
+            </div>
+          </div>
+
+          {error && (
+            <div className="border border-red-200 bg-red-50 text-red-800 rounded-xl px-4 py-3 text-sm">
+              {error}
+            </div>
+          )}
+
+          {isAnalyzing && (
+            <div className="border border-zinc-200 bg-white rounded-xl p-6 space-y-4 animate-pulse">
+              <div className="h-5 w-48 bg-zinc-200 rounded" />
+              <div className="h-4 w-full bg-zinc-100 rounded" />
+              <div className="h-4 w-3/4 bg-zinc-100 rounded" />
+            </div>
+          )}
+
+          {analysis && !isAnalyzing && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <div className="lg:col-span-7 space-y-6">
+                <div className="border border-zinc-200 bg-white rounded-xl p-6 space-y-5">
+                  <div>
+                    <div className="text-xs text-zinc-500">
+                      {analysis.audioCategory} · {analysis.energyLevel} Energy ·{" "}
+                      <span className="font-mono tabular-nums">{analysis.estimatedBpm} BPM</span>
+                    </div>
+                    <h2 className="text-xl font-semibold text-zinc-950 mt-1">{analysis.title}</h2>
+                    <p className="text-sm text-zinc-600 mt-2 leading-relaxed">{analysis.summary}</p>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-4 border-t border-zinc-100">
+                    <div>
+                      <div className="text-xs text-zinc-500">Detected Mood</div>
+                      <div className="text-sm font-medium text-zinc-900 mt-0.5">{analysis.mood}</div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-zinc-500">Recommended Ducking</div>
+                      <div className="text-sm font-medium text-zinc-900 font-mono tabular-nums mt-0.5">
+                        {analysis.recommendedDuckingDb} dB
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-zinc-500">Sonic Textures</div>
+                      <div className="text-sm text-zinc-800 mt-0.5">{analysis.keyTextures}</div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-zinc-500">Pacing & Cadence</div>
+                      <div className="text-sm text-zinc-800 mt-0.5">{analysis.speechCadence}</div>
+                    </div>
+                  </div>
+
+                  {analysis.tags?.length > 0 && (
+                    <div className="pt-4 border-t border-zinc-100 text-xs text-zinc-500">
+                      Keywords: {analysis.tags.join(" · ")}
+                    </div>
+                  )}
+                </div>
+
+                <div className="border border-zinc-200 bg-white rounded-xl p-6">
+                  <div className="flex items-center justify-between gap-4 mb-3">
+                    <h3 className="text-sm font-semibold text-zinc-950">Audio Transcript</h3>
+                    {transcript && (
+                      <button
+                        type="button"
+                        onClick={copyTranscript}
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-600 hover:text-zinc-950 cursor-pointer"
+                      >
+                        {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        {copied ? "Copied" : "Copy Text"}
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-sm text-zinc-700 leading-relaxed whitespace-pre-wrap">
+                    {transcript || "No spoken transcript returned."}
+                  </p>
+                </div>
+              </div>
+
+              <div className="lg:col-span-5 space-y-4">
+                <div className="border border-zinc-200 bg-white rounded-xl p-6 space-y-4">
+                  <div>
+                    <div className="text-xs font-medium text-orange-600">
+                      Recommended Underscore Prompt
+                    </div>
+                    <h3 className="text-base font-semibold text-zinc-950 mt-1">
+                      Tailored Background Music
+                    </h3>
+                  </div>
+
+                  <p className="text-sm text-zinc-700 bg-zinc-50 border border-zinc-200 rounded-lg p-3.5 leading-relaxed">
+                    {analysis.recommendedBgMusicPrompt}
+                  </p>
+
+                  <div className="space-y-2.5 pt-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onSendToMusic(analysis.recommendedBgMusicPrompt, analysis.estimatedBpm)
+                      }
+                      className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 text-sm font-medium text-white bg-zinc-950 hover:bg-zinc-800 rounded-lg transition-colors cursor-pointer"
+                    >
+                      <Music className="w-4 h-4" />
+                      Generate This BG Music
+                    </button>
+
+                    {savedItem && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onSearchWithItem(savedItem, audioDataUrl)}
+                          className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 text-sm font-medium text-zinc-800 bg-zinc-100 hover:bg-zinc-200 rounded-lg transition-colors cursor-pointer"
+                        >
+                          <Search className="w-4 h-4" />
+                          Smart Match Similar Audio
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onSendToMixerVoice(savedItem.id)}
+                          className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 text-sm font-medium text-zinc-800 border border-zinc-200 bg-white hover:bg-zinc-50 rounded-lg transition-colors cursor-pointer"
+                        >
+                          <Sliders className="w-4 h-4" />
+                          Load as Foreground in Mixer
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

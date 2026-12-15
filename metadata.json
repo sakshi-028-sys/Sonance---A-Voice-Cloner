@@ -1,0 +1,6 @@
+{
+  "name": "Sonance Studio",
+  "description": "Audio understanding, expressive text-to-speech, background music generation, and semantic audio matching studio.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
