@@ -19,6 +19,7 @@ import {
 } from "../types/studio";
 import {
   decodeAudioDataUrl,
+  extractCompactWavForAnalysis,
   masterVoiceWav,
   renderCombinedMixWav,
 } from "../utils/audioMixer";
@@ -32,6 +33,7 @@ import {
   type LocalSynthStyle,
 } from "../utils/audioSynth";
 import { fileToBase64 } from "../utils/audioStorage";
+import { ApiResponseError, safeFetchJson } from "../utils/apiClient";
 import { WaveformPlayer } from "./WaveformPlayer";
 
 interface MusicStudioViewProps {
@@ -261,20 +263,28 @@ export function MusicStudioView({
       const encoded = await fileToBase64(file);
       dataUrl = encoded.dataUrl;
 
-      const res = await fetch("/api/music/analyze-reference", {
+      let payloadBase64 = encoded.base64;
+      let payloadMime = file.type || "audio/mpeg";
+      const compact = await extractCompactWavForAnalysis(dataUrl, 30);
+      if (compact) {
+        payloadBase64 = compact.base64;
+        payloadMime = compact.mimeType;
+      } else if (payloadBase64.length > 15 * 1024 * 1024) {
+        throw new Error("Reference media exceeds live upload size limit.");
+      }
+
+      const data = await safeFetchJson<{
+        music: Record<string, any>;
+        voice?: Record<string, any>;
+      }>("/api/music/analyze-reference", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          mediaBase64: encoded.base64,
-          mimeType: file.type || "audio/mpeg",
+          mediaBase64: payloadBase64,
+          mimeType: payloadMime,
           fileName: file.name,
         }),
       });
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Reference analysis failed.");
-      }
 
       const m = data.music;
       const v = data.voice;
@@ -415,7 +425,7 @@ export function MusicStudioView({
 
     try {
       setRenderStepLabel("1/3 Synthesizing reference-style voiceover...");
-      const voiceRes = await fetch("/api/voice/clone-generate", {
+      const voiceData = await safeFetchJson<{ audioDataUrl: string }>("/api/voice/clone-generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -439,11 +449,6 @@ export function MusicStudioView({
           qualityTier,
         }),
       });
-
-      const voiceData = await voiceRes.json();
-      if (!voiceRes.ok) {
-        throw new Error(voiceData.error || "Voice synthesis failed.");
-      }
 
       setRenderStepLabel("2/3 Mastering 48 kHz voice & recreating matched BG music...");
       const masteredVoice = await masterVoiceWav(
@@ -553,7 +558,12 @@ export function MusicStudioView({
     setRequiresPaidKey(false);
 
     try {
-      const res = await fetch("/api/music/generate", {
+      const data = await safeFetchJson<{
+        audioDataUrl: string;
+        lyrics?: string;
+        mimeType?: string;
+        embedding?: number[];
+      }>("/api/music/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -562,12 +572,6 @@ export function MusicStudioView({
           ...(refImageBase64 ? { imageBase64: refImageBase64, imageMimeType: refImageMime } : {}),
         }),
       });
-
-      const data = await res.json();
-      if (!res.ok) {
-        setRequiresPaidKey(Boolean(data.requiresPaidKey));
-        throw new Error(data.error || "Music generation failed.");
-      }
 
       setGeneratedUrl(data.audioDataUrl);
       setGeneratedLyrics(data.lyrics || "");
@@ -598,6 +602,9 @@ export function MusicStudioView({
       await onAddLibraryItem(newItem, data.audioDataUrl);
       setGeneratedItem(newItem);
     } catch (err) {
+      if (err instanceof ApiResponseError && err.requiresPaidKey) {
+        setRequiresPaidKey(true);
+      }
       setError(err instanceof Error ? err.message : "Failed to generate music.");
     } finally {
       setIsGenerating(false);

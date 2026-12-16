@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { ImagePlus, Mic, Music, Play, RotateCcw, Search, Sliders, Upload, X } from "lucide-react";
+import { ImagePlus, Mic, Music, Pause, Play, RotateCcw, Search, Sliders, Upload, X } from "lucide-react";
 import { HINGLISH_REEL_PRESETS, STARTER_BLUEPRINTS, type LibraryItem, type VoiceStyleProfile } from "../types/studio";
 import { fileToBase64, formatDuration, getAudioDataUrl, stripDataUrlPrefix } from "../utils/audioStorage";
+import { extractCompactWavForAnalysis } from "../utils/audioMixer";
+import { safeFetchJson } from "../utils/apiClient";
+import { generateLocalUnderscoreWav, pickStyleFromPrompt } from "../utils/audioSynth";
 import { WaveformPlayer } from "./WaveformPlayer";
 
 interface SmartSearchViewProps {
@@ -138,9 +141,16 @@ export function SmartSearchView({
     "all" | "library" | "voice" | "music" | "mix" | "blueprint"
   >("all");
 
+  const auditionSectionRef = useRef<HTMLDivElement | null>(null);
+  const previewCacheRef = useRef<Map<string, string>>(new Map());
   const [auditionUrl, setAuditionUrl] = useState<string>("");
   const [auditionTitle, setAuditionTitle] = useState<string>("");
   const [auditionItem, setAuditionItem] = useState<LibraryItem | null>(null);
+  const [loadingAuditionId, setLoadingAuditionId] = useState<string>("");
+  const [isAuditionPlaying, setIsAuditionPlaying] = useState<boolean>(false);
+  const [playCommand, setPlayCommand] = useState<{ key: number; action: "play" | "pause" } | null>(
+    null
+  );
   const [blueprintEmbeddings, setBlueprintEmbeddings] = useState<Record<string, number[]>>({});
 
   const deletedById = new Map(deletedVoiceProfiles.map((p) => [p.id, p]));
@@ -262,7 +272,10 @@ export function SmartSearchView({
         embedding: item.embedding,
       }));
 
-      const res = await fetch("/api/search/match", {
+      const data = await safeFetchJson<{
+        matches?: Array<{ id: string; score: number }>;
+        computedEmbeddings?: Record<string, number[]>;
+      }>("/api/search/match", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -274,11 +287,6 @@ export function SmartSearchView({
           items: payloadItems,
         }),
       });
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Semantic search failed.");
-      }
 
       if (data.computedEmbeddings && Object.keys(data.computedEmbeddings).length > 0) {
         onCacheEmbeddings(data.computedEmbeddings);
@@ -335,10 +343,19 @@ export function SmartSearchView({
 
   const handleAudioQueryPick = async (file?: File) => {
     if (!file) return;
-    const { base64 } = await fileToBase64(file);
+    const { base64, dataUrl } = await fileToBase64(file);
+    let finalBase64 = base64;
+    let finalMime = file.type || "audio/mpeg";
+    if (base64.length > 10 * 1024 * 1024) {
+      const compact = await extractCompactWavForAnalysis(dataUrl, 24);
+      if (compact) {
+        finalBase64 = compact.base64;
+        finalMime = compact.mimeType;
+      }
+    }
     setQueryAudioName(file.name);
-    setQueryAudioBase64(base64);
-    setQueryAudioMime(file.type || "audio/mpeg");
+    setQueryAudioBase64(finalBase64);
+    setQueryAudioMime(finalMime);
   };
 
   const handleImageQueryPick = async (file?: File) => {
@@ -350,11 +367,51 @@ export function SmartSearchView({
   };
 
   const handleAudition = async (item: LibraryItem) => {
-    const url = await getAudioDataUrl(item.id);
-    if (url) {
+    setError("");
+    if (auditionItem?.id === item.id && auditionUrl) {
+      setPlayCommand({
+        key: Date.now(),
+        action: isAuditionPlaying ? "pause" : "play",
+      });
+      return;
+    }
+
+    setLoadingAuditionId(item.id);
+    try {
+      let url = previewCacheRef.current.get(item.id) || null;
+      if (!url && item.hasAudio) {
+        url = await getAudioDataUrl(item.id);
+      }
+      if (!url && (item.kind === "music" || item.kind === "blueprint")) {
+        const rendered = await generateLocalUnderscoreWav({
+          style: pickStyleFromPrompt(`${item.title} ${item.mood || ""} ${item.promptOrTranscript}`),
+          bpm: item.bpm || 96,
+          durationSec: 15,
+          promptHint: item.promptOrTranscript,
+        });
+        url = rendered.dataUrl;
+        previewCacheRef.current.set(item.id, url);
+      }
+
+      if (!url) {
+        setError(
+          `Saved audio bytes for "${item.title}" were not found in browser storage. Click "Clone / Use Voice" to regenerate audio with this exact tone.`
+        );
+        return;
+      }
+
+      previewCacheRef.current.set(item.id, url);
       setAuditionUrl(url);
       setAuditionTitle(item.title);
       setAuditionItem(item);
+      setPlayCommand({ key: Date.now(), action: "play" });
+      setTimeout(() => {
+        auditionSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }, 40);
+    } catch {
+      setError(`Could not load audio preview for "${item.title}".`);
+    } finally {
+      setLoadingAuditionId("");
     }
   };
 
@@ -519,12 +576,14 @@ export function SmartSearchView({
       )}
 
       {auditionUrl && (
-        <div className="space-y-2.5">
+        <div ref={auditionSectionRef} className="space-y-2.5">
           <WaveformPlayer
             audioDataUrl={auditionUrl}
             title={auditionTitle}
-            meta="Matched Audio Preview"
+            meta={auditionItem?.hasAudio ? "Matched Audio Preview" : "15s Instant Blueprint Preview"}
             compact
+            externalPlayCommand={playCommand}
+            onPlayStateChange={setIsAuditionPlaying}
           />
           {auditionItem && (
             <div className="flex flex-wrap items-center gap-2.5">
@@ -659,11 +718,24 @@ export function SmartSearchView({
                     <>
                       <button
                         type="button"
-                        onClick={() => handleAudition(item)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-zinc-800 bg-zinc-100 hover:bg-zinc-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                        disabled={loadingAuditionId === item.id}
+                        onClick={() => void handleAudition(item)}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                          auditionItem?.id === item.id && isAuditionPlaying
+                            ? "text-white bg-zinc-950 hover:bg-zinc-800"
+                            : "text-zinc-800 bg-zinc-100 hover:bg-zinc-200"
+                        }`}
                       >
-                        <Play className="w-3.5 h-3.5" />
-                        Play
+                        {auditionItem?.id === item.id && isAuditionPlaying ? (
+                          <Pause className="w-3.5 h-3.5" />
+                        ) : (
+                          <Play className="w-3.5 h-3.5" />
+                        )}
+                        {loadingAuditionId === item.id
+                          ? "Loading..."
+                          : auditionItem?.id === item.id && isAuditionPlaying
+                            ? "Pause"
+                            : "Play"}
                       </button>
                       <button
                         type="button"
@@ -722,6 +794,27 @@ export function SmartSearchView({
                     </button>
                   ) : (
                     <>
+                      <button
+                        type="button"
+                        disabled={loadingAuditionId === item.id}
+                        onClick={() => void handleAudition(item)}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                          auditionItem?.id === item.id && isAuditionPlaying
+                            ? "text-white bg-zinc-950 hover:bg-zinc-800"
+                            : "text-zinc-800 bg-zinc-100 hover:bg-zinc-200"
+                        }`}
+                      >
+                        {auditionItem?.id === item.id && isAuditionPlaying ? (
+                          <Pause className="w-3.5 h-3.5" />
+                        ) : (
+                          <Play className="w-3.5 h-3.5" />
+                        )}
+                        {loadingAuditionId === item.id
+                          ? "Rendering..."
+                          : auditionItem?.id === item.id && isAuditionPlaying
+                            ? "Pause"
+                            : "Play"}
+                      </button>
                       <button
                         type="button"
                         onClick={() => {

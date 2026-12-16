@@ -94,6 +94,7 @@ export default function App() {
     musicFadeOutSec: 2.5,
     musicOffsetSec: 0,
     loopMusic: true,
+    voiceMastering: "raw",
   });
 
   useEffect(() => {

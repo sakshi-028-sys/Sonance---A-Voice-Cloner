@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Layers, Mic, Music, Play, Search, Sliders, Square, Upload, Volume2 } from "lucide-react";
 import type { LibraryItem, MixerSettings } from "../types/studio";
-import { decodeAudioDataUrl, renderCombinedMixWav } from "../utils/audioMixer";
+import { decodeAudioDataUrl, masterVoiceWav, renderCombinedMixWav } from "../utils/audioMixer";
 import { generateLocalUnderscoreWav, LOCAL_SYNTH_PRESETS, type LocalSynthStyle } from "../utils/audioSynth";
 import { fileToBase64, formatDuration, getAudioDataUrl } from "../utils/audioStorage";
 import { WaveformPlayer } from "./WaveformPlayer";
@@ -184,8 +184,14 @@ export function MixerStudioView({
         settings.voiceItemId ? getAudioDataUrl(settings.voiceItemId) : Promise.resolve(null),
         settings.musicItemId ? getAudioDataUrl(settings.musicItemId) : Promise.resolve(null),
       ]);
+      const voicePreset = settings.voiceMastering || "raw";
+      const processedVoiceDataUrl =
+        voiceDataUrl && voicePreset !== "raw"
+          ? (await masterVoiceWav(voiceDataUrl, voicePreset)).dataUrl
+          : voiceDataUrl;
+
       const [voiceBuffer, musicBuffer] = await Promise.all([
-        voiceDataUrl ? decodeAudioDataUrl(voiceDataUrl) : Promise.resolve(null),
+        processedVoiceDataUrl ? decodeAudioDataUrl(processedVoiceDataUrl) : Promise.resolve(null),
         musicDataUrl ? decodeAudioDataUrl(musicDataUrl) : Promise.resolve(null),
       ]);
 
@@ -239,8 +245,14 @@ export function MixerStudioView({
         settings.musicItemId ? getAudioDataUrl(settings.musicItemId) : Promise.resolve(null),
       ]);
 
+      const voicePreset = settings.voiceMastering || "raw";
+      const processedVoiceDataUrl =
+        voiceDataUrl && voicePreset !== "raw"
+          ? (await masterVoiceWav(voiceDataUrl, voicePreset)).dataUrl
+          : voiceDataUrl;
+
       const [voiceBuffer, musicBuffer] = await Promise.all([
-        voiceDataUrl ? decodeAudioDataUrl(voiceDataUrl) : Promise.resolve(null),
+        processedVoiceDataUrl ? decodeAudioDataUrl(processedVoiceDataUrl) : Promise.resolve(null),
         musicDataUrl ? decodeAudioDataUrl(musicDataUrl) : Promise.resolve(null),
       ]);
 
@@ -375,24 +387,47 @@ export function MixerStudioView({
               </select>
             </div>
 
-            <div>
-              <div className="flex items-center justify-between text-xs mb-2">
-                <span className="text-zinc-600">Voice Level</span>
-                <span className="font-mono text-zinc-950 tabular-nums">
-                  {Math.round(settings.voiceGain * 100)}%
-                </span>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+              <div>
+                <div className="flex items-center justify-between text-xs mb-2">
+                  <span className="text-zinc-600">Voice Level</span>
+                  <span className="font-mono text-zinc-950 tabular-nums">
+                    {Math.round(settings.voiceGain * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1.5}
+                  step={0.05}
+                  value={settings.voiceGain}
+                  onChange={(e) =>
+                    onUpdateSettings({ ...settings, voiceGain: Number(e.target.value) })
+                  }
+                  className="w-full studio-slider"
+                />
               </div>
-              <input
-                type="range"
-                min={0}
-                max={1.5}
-                step={0.05}
-                value={settings.voiceGain}
-                onChange={(e) =>
-                  onUpdateSettings({ ...settings, voiceGain: Number(e.target.value) })
-                }
-                className="w-full studio-slider"
-              />
+
+              <div>
+                <label htmlFor="mixer-voice-mastering" className="text-xs text-zinc-600 block mb-1.5">
+                  Track 01 Mastering
+                </label>
+                <select
+                  id="mixer-voice-mastering"
+                  value={settings.voiceMastering || "raw"}
+                  onChange={(e) =>
+                    onUpdateSettings({
+                      ...settings,
+                      voiceMastering: e.target.value as "reel-punch" | "warm-friendly" | "raw",
+                    })
+                  }
+                  className="w-full text-xs bg-zinc-50 border border-zinc-200 rounded-lg px-2.5 py-2 text-zinc-900 focus:outline-none focus:border-zinc-950"
+                >
+                  <option value="raw">Original (Keep Source Audio)</option>
+                  <option value="reel-punch">Reel Punch (48 kHz EQ + Comp)</option>
+                  <option value="warm-friendly">Warm Friendly Broadcast (48 kHz)</option>
+                </select>
+              </div>
             </div>
 
             {selectedVoice && (

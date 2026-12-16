@@ -48,18 +48,30 @@
 
         ensureWritableFetch(typeof window !== "undefined" ? window : null);
         ensureWritableFetch(typeof globalThis !== "undefined" ? globalThis : null);
+        ensureWritableFetch(typeof self !== "undefined" ? self : null);
+
+        function isExtensionErrorText(text) {
+          if (!text) return false;
+          var s = String(text);
+          return (
+            s.indexOf("chrome-extension://") !== -1 ||
+            s.indexOf("moz-extension://") !== -1 ||
+            s.indexOf("frame_ant") !== -1 ||
+            s.indexOf("Cannot set property fetch of #<Window>") !== -1
+          );
+        }
 
         if (typeof window !== "undefined" && window.addEventListener) {
           window.addEventListener(
             "error",
             function (event) {
               var src = (event && event.filename) || "";
+              var msg = (event && event.message) || "";
               var stack = (event && event.error && event.error.stack) || "";
               if (
-                src.indexOf("chrome-extension://") === 0 ||
-                src.indexOf("moz-extension://") === 0 ||
-                stack.indexOf("chrome-extension://") !== -1 ||
-                stack.indexOf("moz-extension://") !== -1
+                isExtensionErrorText(src) ||
+                isExtensionErrorText(msg) ||
+                isExtensionErrorText(stack)
               ) {
                 event.preventDefault();
                 event.stopImmediatePropagation();
@@ -73,10 +85,7 @@
             function (event) {
               var reason = event && event.reason;
               var stack = (reason && reason.stack) || String(reason || "");
-              if (
-                stack.indexOf("chrome-extension://") !== -1 ||
-                stack.indexOf("moz-extension://") !== -1
-              ) {
+              if (isExtensionErrorText(stack)) {
                 event.preventDefault();
                 event.stopImmediatePropagation();
               }

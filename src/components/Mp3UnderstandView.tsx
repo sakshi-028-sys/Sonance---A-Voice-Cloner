@@ -13,7 +13,8 @@ import {
 } from "lucide-react";
 import type { AudioAnalysisResult, LibraryItem } from "../types/studio";
 import { fileToBase64, formatDuration } from "../utils/audioStorage";
-import { decodeAudioDataUrl } from "../utils/audioMixer";
+import { decodeAudioDataUrl, extractCompactWavForAnalysis } from "../utils/audioMixer";
+import { safeFetchJson } from "../utils/apiClient";
 import { WaveformPlayer } from "./WaveformPlayer";
 
 interface Mp3UnderstandViewProps {
@@ -130,19 +131,34 @@ export function Mp3UnderstandView({
     setIsAnalyzing(true);
     setError("");
     try {
-      const res = await fetch("/api/audio/analyze", {
+      let payloadBase64 = audioBase64;
+      let payloadMime = mimeType;
+
+      if (audioDataUrl && audioBase64.length > 15 * 1024 * 1024) {
+        const compact = await extractCompactWavForAnalysis(audioDataUrl, 45);
+        if (compact) {
+          payloadBase64 = compact.base64;
+          payloadMime = compact.mimeType;
+        } else {
+          throw new Error(
+            "Media file is too large for live upload (limit ~15 MB). Please trim the clip or export a smaller MP3."
+          );
+        }
+      }
+
+      const data = await safeFetchJson<{
+        transcript?: string;
+        analysis: AudioAnalysisResult;
+        embedding?: number[];
+      }>("/api/audio/analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          audioBase64,
-          mimeType,
+          audioBase64: payloadBase64,
+          mimeType: payloadMime,
           fileName,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Failed to analyze media file.");
-      }
 
       setTranscript(data.transcript || "");
       setAnalysis(data.analysis);

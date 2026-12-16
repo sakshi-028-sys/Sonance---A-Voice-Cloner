@@ -461,19 +461,57 @@ function setCache(key: string, value: unknown): void {
   responseCache.set(key, value);
 }
 
+function parseJsonResponse<T = Record<string, unknown>>(text?: string): T {
+  const cleaned = (text ?? "{}")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  return JSON.parse(cleaned || "{}") as T;
+}
+
 function parseGeminiError(
   err: unknown,
   isPaidModel = false
 ): { status: number; message: string; requiresPaidKey: boolean } {
   const anyErr = err as { status?: number; message?: string; error?: { code?: number; message?: string; status?: string } };
-  const rawMessage =
+  let rawMessage =
     anyErr?.error?.message ||
     anyErr?.message ||
     "An unexpected error occurred while communicating with Gemini.";
+
+  // Unwrap serialized JSON error payloads returned inside SDK Error.message
+  if (rawMessage.trim().startsWith("{")) {
+    try {
+      const parsedJson = JSON.parse(rawMessage);
+      const inner = parsedJson?.error?.message || parsedJson?.message;
+      if (typeof inner === "string" && inner.trim()) {
+        if (inner.trim().startsWith("{")) {
+          try {
+            const deep = JSON.parse(inner);
+            if (typeof deep?.error?.message === "string") rawMessage = deep.error.message;
+          } catch {
+            rawMessage = inner;
+          }
+        } else {
+          rawMessage = inner;
+        }
+      }
+    } catch {
+      // keep rawMessage
+    }
+  }
+
   const statusCode =
     anyErr?.status ||
     anyErr?.error?.code ||
-    (rawMessage.includes("403") ? 403 : rawMessage.includes("429") ? 429 : 500);
+    (rawMessage.includes("403")
+      ? 403
+      : rawMessage.includes("429")
+        ? 429
+        : rawMessage.includes("404") || rawMessage.includes("NOT_FOUND")
+          ? 404
+          : 500);
 
   if (
     statusCode === 403 ||
@@ -500,6 +538,16 @@ function parseGeminiError(
       message: isPaidModel
         ? "Lyria music quota exceeded or requires a paid API key. Switch to the Local Synth Engine tab for unlimited free background tracks, or add a billing-enabled key in Settings > Secrets."
         : "Gemini free-tier RPM limit is temporarily busy even after auto-retry. Wait 10-15 seconds before retrying, or switch Synthesis Engine to High-Quota Fast mode.",
+      requiresPaidKey: isPaidModel,
+    };
+  }
+
+  if (statusCode === 404 || rawMessage.includes("NOT_FOUND")) {
+    return {
+      status: 404,
+      message: isPaidModel
+        ? "The selected Lyria model endpoint was not found or is unavailable for this key. Switch to the unlimited Local Synth Engine or select a billing-enabled API key in Settings > Secrets."
+        : rawMessage,
       requiresPaidKey: isPaidModel,
     };
   }
@@ -1433,7 +1481,7 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
             throw err;
           }
         }
-        parsed = JSON.parse((response.text ?? "{}").trim()) as Record<string, unknown>;
+        parsed = parseJsonResponse<Record<string, unknown>>(response.text);
       } catch (err) {
         // Pitch-F0 + Acoustic + metadata failsafe so "Clone Delivery Style" ALWAYS builds a tailored clone profile
         const baseName = (fileName || "Reference Clip").replace(/\.[^.]+$/, "");
@@ -1859,7 +1907,8 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
 
       const selectedModel =
         model === "lyria-3-pro-preview" ? "lyria-3-pro-preview" : "lyria-3-clip-preview";
-      const ai = getAiClient();
+      // Lyria models are hosted on v1beta; using v1 causes 404 NOT_FOUND
+      const ai = getTtsAiClient();
 
       const contents =
         imageBase64 && imageMimeType
@@ -2074,7 +2123,7 @@ Voice style: "${style || "Natural narration"}"`;
         }
       }
 
-      const parsed = JSON.parse((response.text ?? "{}").trim());
+      const parsed = parseJsonResponse(response.text);
       setCache(key, parsed);
       res.json(parsed);
     } catch (err) {
@@ -2229,7 +2278,7 @@ LAYER B — FOREGROUND VOICE / SPEECH (if speech is present):
         response = await runRefAnalyze("gemini-4-hydrogen", 24000);
       }
 
-      const raw = JSON.parse((response.text ?? "{}").trim());
+      const raw = parseJsonResponse<Record<string, any>>(response.text);
       const validStyles = [
         "reel-groove",
         "podcast-rhodes",
@@ -2304,6 +2353,38 @@ LAYER B — FOREGROUND VOICE / SPEECH (if speech is present):
       res.status(parsed.status).json({ error: parsed.message });
     }
   });
+
+  app.all("/api/*", (_req, res) => {
+    res.status(404).json({ error: "API route not found." });
+  });
+
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (!req.path.startsWith("/api/")) {
+        next(err);
+        return;
+      }
+      const anyErr = err as { status?: number; statusCode?: number; type?: string; message?: string };
+      if (anyErr?.type === "entity.too.large" || anyErr?.status === 413 || anyErr?.statusCode === 413) {
+        res.status(413).json({
+          error: "Uploaded audio/video payload exceeds server size limit. Please try a shorter clip or MP3.",
+        });
+        return;
+      }
+      if (anyErr?.type === "entity.parse.failed") {
+        res.status(400).json({ error: "Invalid JSON request body." });
+        return;
+      }
+      res.status(anyErr?.status || anyErr?.statusCode || 500).json({
+        error: anyErr?.message || "Unexpected server error.",
+      });
+    }
+  );
 
   if (process.env.NODE_ENV !== "production") {
     const { createServer: createViteServer } = await import("vite");

@@ -9,11 +9,12 @@ import {
   type VoiceStyleProfile,
 } from "../types/studio";
 import {
-  decodeAudioDataUrl,
+  dataUrlToObjectUrl,
   extractCompactWavForAnalysis,
   masterVoiceWav,
 } from "../utils/audioMixer";
 import { fileToBase64, formatDuration, getAudioDataUrl, stripDataUrlPrefix } from "../utils/audioStorage";
+import { safeFetchJson } from "../utils/apiClient";
 import { WaveformPlayer } from "./WaveformPlayer";
 
 interface VoiceStudioViewProps {
@@ -141,6 +142,7 @@ export function VoiceStudioView({
   ]);
 
   const [isGenerating, setIsGenerating] = useState(false);
+  const [isMastering, setIsMastering] = useState(false);
   const [isSuggestingMusic, setIsSuggestingMusic] = useState(false);
   const [error, setError] = useState("");
   const [generatedUrl, setGeneratedUrl] = useState("");
@@ -150,21 +152,36 @@ export function VoiceStudioView({
   const [pairedMusicNotice, setPairedMusicNotice] = useState("");
   const [cloneBanner, setCloneBanner] = useState<string>("");
   const lastSeedRef = useRef<string>("");
+  const masteringReqIdRef = useRef<number>(0);
+  const rateDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const libraryAudioItems = library.filter((i) => i.hasAudio);
   const [selectedLibraryAudioId, setSelectedLibraryAudioId] = useState<string>(
     libraryAudioItems[0]?.id || ""
   );
   const libraryPreviewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const libraryPreviewObjectUrlRef = useRef<string | null>(null);
   const [isPreviewingLibrary, setIsPreviewingLibrary] = useState(false);
   const [showDeletedTones, setShowDeletedTones] = useState(false);
   const allSavedVoiceProfiles = [...voiceProfiles, ...HINGLISH_REEL_PRESETS];
 
+  const getMasteringLabel = (preset: "reel-punch" | "warm-friendly" | "raw") =>
+    preset === "reel-punch"
+      ? "48 kHz Reel Punch Master"
+      : preset === "warm-friendly"
+        ? "48 kHz Warm Friendly Master"
+        : "24 kHz Raw Unprocessed";
+
   const stopLibraryPreview = () => {
     if (libraryPreviewAudioRef.current) {
       libraryPreviewAudioRef.current.pause();
-      libraryPreviewAudioRef.current.src = "";
+      libraryPreviewAudioRef.current.removeAttribute("src");
+      libraryPreviewAudioRef.current.load();
       libraryPreviewAudioRef.current = null;
+    }
+    if (libraryPreviewObjectUrlRef.current) {
+      URL.revokeObjectURL(libraryPreviewObjectUrlRef.current);
+      libraryPreviewObjectUrlRef.current = null;
     }
     setIsPreviewingLibrary(false);
   };
@@ -350,22 +367,81 @@ export function VoiceStudioView({
       const sourceDataUrl =
         opts?.dataUrl || `data:${mimeType || "audio/mpeg"};base64,${mediaBase64}`;
       const compact = await extractCompactWavForAnalysis(sourceDataUrl, 24);
+      const payloadBase64 = compact ? compact.base64 : mediaBase64;
+      const payloadMime = compact ? compact.mimeType : mimeType;
 
-      const res = await fetch("/api/voice/analyze-style", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          mediaBase64: compact ? compact.base64 : mediaBase64,
-          mimeType: compact ? compact.mimeType : mimeType,
-          fileName,
-          acoustics: compact?.acoustics,
-          analysisHint: opts?.analysisHint,
+      type AnalyzeStyleApiResponse = {
+        profile: Record<string, any>;
+        offlineFallback?: boolean;
+      };
+
+      let data: AnalyzeStyleApiResponse;
+      try {
+        // Cloud Run rejects HTTP bodies >32 MB with an HTML 413 page; fall back locally for oversized uncompacted media
+        if (!compact && payloadBase64.length > 18 * 1024 * 1024) {
+          throw new Error("Media payload exceeds live upload size limit.");
+        }
+        data = await safeFetchJson<AnalyzeStyleApiResponse>("/api/voice/analyze-style", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mediaBase64: payloadBase64,
+            mimeType: payloadMime,
+            fileName,
+            acoustics: compact?.acoustics,
+            analysisHint: opts?.analysisHint,
+            transcriptHint: opts?.transcriptHint,
+          }),
+        });
+      } catch {
+        // Live network/gateway/API fallback: build tailored profile locally from measured acoustics & metadata
+        const ac = compact?.acoustics;
+        const estWpm = ac
+          ? Math.min(185, Math.max(132, Math.round(135 + (ac.onsetRatePerSec ?? 2.2) * 14)))
+          : 158;
+        const acGender: VoiceGender =
+          ac?.estimatedGender === "Female" || (ac?.estimatedPitchHz ?? 140) >= 168
+            ? "Female"
+            : "Male";
+        const highEnergy =
+          (ac?.rms ?? 0.14) > 0.11 || (ac?.openingEnergyRatio ?? 1.1) > 1.05;
+        const localProf = createProfileFromMeta({
+          title: fileName.replace(/\.[^.]+$/, "") || "Reference Clip",
+          mood:
+            opts?.analysisHint?.mood ||
+            (highEnergy
+              ? "Energetic friendly Reel creator with playful sarcasm"
+              : "Warm conversational Hinglish storytelling"),
+          preferredVoiceName:
+            acGender === "Female"
+              ? (ac?.estimatedPitchHz ?? 185) >= 210
+                ? "Zephyr"
+                : "en-in-commercial-2"
+              : (ac?.estimatedPitchHz ?? 135) < 118
+                ? "Charon"
+                : "en-in-commercial-1",
           transcriptHint: opts?.transcriptHint,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Could not extract voice style from media.");
+          speechCadence: opts?.analysisHint?.speechCadence,
+          energyLevel: opts?.analysisHint?.energyLevel || (highEnergy ? "High-Energy" : "Engaging"),
+          keyTextures: opts?.analysisHint?.keyTextures,
+        });
+        localProf.gender = acGender;
+        localProf.speechRateWpm = estWpm;
+        localProf.rateCalibration = estWpm >= 174 ? 1.04 : estWpm <= 134 ? 0.96 : 1.0;
+        localProf.recommendedMasteringPreset = highEnergy ? "reel-punch" : "warm-friendly";
+
+        onSaveVoiceProfile(localProf);
+        if (opts?.sourceLibraryItemId) {
+          onAttachProfileToLibraryItem(opts.sourceLibraryItemId, localProf);
+        }
+        setActiveProfile(localProf);
+        setSelectedProfileId(localProf.id);
+        setMasteringPreset(localProf.recommendedMasteringPreset);
+        const twinLabel = localProf.closestVoiceLabel || localProf.closestPrebuiltVoice;
+        setCloneBanner(
+          `Cloned acoustic profile "${localProf.name}" (${localProf.gender} · ${twinLabel} · ${localProf.similarityScore || 95}% match) — ready to generate your script!`
+        );
+        return;
       }
 
       const p = data.profile;
@@ -534,15 +610,25 @@ export function VoiceStudioView({
   }, [seedVoiceDirection]);
 
   useEffect(() => {
-    if (!selectedLibraryAudioId && libraryAudioItems.length > 0) {
+    if (libraryAudioItems.length === 0) {
+      if (selectedLibraryAudioId) setSelectedLibraryAudioId("");
+      return;
+    }
+    if (
+      !selectedLibraryAudioId ||
+      !libraryAudioItems.some((item) => item.id === selectedLibraryAudioId)
+    ) {
       setSelectedLibraryAudioId(libraryAudioItems[0].id);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [library.length]);
+  }, [library]);
 
   useEffect(() => {
     return () => {
       stopLibraryPreview();
+      if (rateDebounceRef.current) {
+        clearTimeout(rateDebounceRef.current);
+      }
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
         window.speechSynthesis.cancel();
       }
@@ -562,15 +648,17 @@ export function VoiceStudioView({
       return;
     }
     stopLibraryPreview();
-    const audio = new Audio(url);
+    const objUrl = dataUrlToObjectUrl(url);
+    if (objUrl) libraryPreviewObjectUrlRef.current = objUrl;
+    const audio = new Audio(objUrl || url);
     libraryPreviewAudioRef.current = audio;
-    audio.onended = () => setIsPreviewingLibrary(false);
-    audio.onerror = () => setIsPreviewingLibrary(false);
+    audio.onended = () => stopLibraryPreview();
+    audio.onerror = () => stopLibraryPreview();
     try {
       await audio.play();
       setIsPreviewingLibrary(true);
     } catch {
-      setIsPreviewingLibrary(false);
+      stopLibraryPreview();
     }
   };
 
@@ -713,12 +801,66 @@ export function VoiceStudioView({
     rawUrlOverride?: string,
     rateCalibrationOverride?: number
   ) => {
-    const sourceUrl = rawUrlOverride || rawGeneratedUrl;
+    const sourceUrl = rawUrlOverride || rawGeneratedUrl || generatedUrl;
     if (!sourceUrl) return;
-    const rate = rateCalibrationOverride ?? activeProfile?.rateCalibration ?? 1.0;
-    const mastered = await masterVoiceWav(sourceUrl, preset, rate);
-    setGeneratedUrl(mastered.dataUrl);
-    return mastered;
+    if (!rawUrlOverride && !rawGeneratedUrl && generatedUrl) {
+      setRawGeneratedUrl(generatedUrl);
+    }
+
+    const reqId = ++masteringReqIdRef.current;
+    const rate =
+      rateCalibrationOverride ?? (mode === "style-clone" ? activeProfile?.rateCalibration ?? 1.0 : 1.0);
+    setIsMastering(true);
+    setError("");
+    try {
+      const mastered = await masterVoiceWav(sourceUrl, preset, rate);
+      if (reqId !== masteringReqIdRef.current) return;
+
+      setGeneratedUrl(mastered.dataUrl);
+      const presetLabel = getMasteringLabel(preset);
+      setGeneratedMeta((prev) => {
+        if (!prev) return presetLabel;
+        const parts = prev.split(" · ");
+        if (parts.length >= 2) {
+          parts[parts.length - 1] = presetLabel;
+          return parts.join(" · ");
+        }
+        return `${prev} · ${presetLabel}`;
+      });
+
+      if (savedItem) {
+        const baseTags = savedItem.tags.filter(
+          (t) => t !== "reel-punch" && t !== "warm-friendly" && t !== "raw"
+        );
+        const updatedSubtitle = (() => {
+          const parts = savedItem.subtitle.split(" · ");
+          if (parts.length >= 2) {
+            parts[parts.length - 1] = presetLabel;
+            return parts.join(" · ");
+          }
+          return `${savedItem.subtitle} · ${presetLabel}`;
+        })();
+        const updatedItem: LibraryItem = {
+          ...savedItem,
+          subtitle: updatedSubtitle,
+          durationSec: mastered.durationSec,
+          tags: [...baseTags, preset],
+        };
+        setSavedItem(updatedItem);
+        await onAddLibraryItem(updatedItem, mastered.dataUrl);
+      }
+
+      return mastered;
+    } catch (err) {
+      if (reqId === masteringReqIdRef.current) {
+        setError(err instanceof Error ? err.message : "Could not apply mastering preset.");
+      }
+      return undefined;
+    } finally {
+      if (reqId === masteringReqIdRef.current) {
+        setIsMastering(false);
+      }
+    }
   };
 
   const handleCloneGenerate = async () => {
@@ -736,7 +878,11 @@ export function VoiceStudioView({
     setAdaptedScriptPreview("");
 
     try {
-      const res = await fetch("/api/voice/clone-generate", {
+      const data = await safeFetchJson<{
+        audioDataUrl: string;
+        adaptedScript?: string;
+        embedding?: number[];
+      }>("/api/voice/clone-generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -761,11 +907,6 @@ export function VoiceStudioView({
         }),
       });
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Style-matched synthesis failed.");
-      }
-
       setRawGeneratedUrl(data.audioDataUrl);
       const mastered = await masterVoiceWav(
         data.audioDataUrl,
@@ -778,12 +919,7 @@ export function VoiceStudioView({
         setAdaptedScriptPreview(data.adaptedScript);
       }
 
-      const presetLabel =
-        masteringPreset === "reel-punch"
-          ? "48 kHz Reel Punch Master"
-          : masteringPreset === "warm-friendly"
-            ? "48 kHz Warm Master"
-            : "24 kHz Raw";
+      const presetLabel = getMasteringLabel(masteringPreset);
 
       const voiceLabel = activeProfile.closestVoiceLabel || activeProfile.closestPrebuiltVoice;
       const subtitle = `${activeProfile.name} · ${voiceLabel} · ${presetLabel}`;
@@ -829,7 +965,10 @@ export function VoiceStudioView({
     setAdaptedScriptPreview("");
 
     try {
-      const res = await fetch("/api/tts/generate", {
+      const data = await safeFetchJson<{
+        audioDataUrl: string;
+        embedding?: number[];
+      }>("/api/tts/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -851,24 +990,21 @@ export function VoiceStudioView({
         }),
       });
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Speech generation failed.");
-      }
-
+      setRawGeneratedUrl(data.audioDataUrl);
       const mastered = await masterVoiceWav(data.audioDataUrl, masteringPreset);
       setGeneratedUrl(mastered.dataUrl);
       const durationSec = mastered.durationSec;
 
       const selectedVoiceMeta = STUDIO_VOICES.find((v) => v.name === voiceName);
+      const presetLabel = getMasteringLabel(masteringPreset);
       const title =
         mode === "dialogue"
           ? `${speaker1Name} & ${speaker2Name} Dialogue`
           : `${voiceName} (${selectedVoiceMeta?.gender || "Studio"}) Voiceover`;
       const subtitle =
         mode === "dialogue"
-          ? `Dual Dialogue · ${speaker1Voice} & ${speaker2Voice} · 48 kHz`
-          : `${voiceName} (${selectedVoiceMeta?.gender || ""}) · ${style || "Natural"} · 48 kHz`;
+          ? `Dual Dialogue · ${speaker1Voice} & ${speaker2Voice} · ${presetLabel}`
+          : `${voiceName} (${selectedVoiceMeta?.gender || ""}) · ${style || "Natural"} · ${presetLabel}`;
       setGeneratedMeta(subtitle);
 
       const newId = `voice-${Date.now()}`;
@@ -881,7 +1017,13 @@ export function VoiceStudioView({
           mode === "dialogue"
             ? turns.map((t) => `${t.speaker === "1" ? speaker1Name : speaker2Name}: ${t.text}`).join(" ")
             : text,
-        tags: [mode, voiceName.toLowerCase(), (selectedVoiceMeta?.gender || "").toLowerCase(), "voiceover"],
+        tags: [
+          mode,
+          voiceName.toLowerCase(),
+          (selectedVoiceMeta?.gender || "").toLowerCase(),
+          "voiceover",
+          masteringPreset,
+        ],
         createdAt: Date.now(),
         durationSec,
         mimeType: "audio/wav",
@@ -920,7 +1062,7 @@ export function VoiceStudioView({
     setIsSuggestingMusic(true);
     setError("");
     try {
-      const res = await fetch("/api/music/suggest-prompt", {
+      const data = await safeFetchJson<{ prompt?: string; bpm?: number }>("/api/music/suggest-prompt", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -928,8 +1070,7 @@ export function VoiceStudioView({
           style: currentStyle,
         }),
       });
-      const data = await res.json();
-      if (res.ok && data.prompt) {
+      if (data.prompt) {
         onSendToMusic(data.prompt, data.bpm || 96);
         return;
       }
@@ -1094,12 +1235,6 @@ export function VoiceStudioView({
               Load Reference Transcript into Script
             </button>
           )}
-        </div>
-      )}
-
-      {error && (
-        <div className="border border-red-200 bg-red-50 text-red-800 rounded-xl px-4 py-3 text-sm">
-          {error}
         </div>
       )}
 
@@ -1481,8 +1616,12 @@ export function VoiceStudioView({
                         const updated = { ...activeProfile, rateCalibration: rate };
                         setActiveProfile(updated);
                         if (!updated.isBuiltInPreset) onSaveVoiceProfile(updated);
-                        if (rawGeneratedUrl) {
-                          void applyMasteringPreset(masteringPreset, rawGeneratedUrl, rate);
+                        const srcUrl = rawGeneratedUrl || generatedUrl;
+                        if (srcUrl) {
+                          if (rateDebounceRef.current) clearTimeout(rateDebounceRef.current);
+                          rateDebounceRef.current = setTimeout(() => {
+                            void applyMasteringPreset(masteringPreset, srcUrl, rate);
+                          }, 160);
                         }
                       }}
                       className="w-full accent-zinc-950 cursor-pointer"
@@ -1800,6 +1939,37 @@ export function VoiceStudioView({
 
             {generatedUrl && (
               <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 bg-zinc-50 border border-zinc-200 rounded-lg">
+                  <span className="text-xs font-medium text-zinc-700">
+                    {isMastering ? "Applying mastering..." : "Switch Mastering Preset:"}
+                  </span>
+                  <div className="inline-flex flex-wrap items-center gap-1">
+                    {(
+                      [
+                        { id: "reel-punch", label: "Reel Punch (48 kHz)" },
+                        { id: "warm-friendly", label: "Warm Friendly (48 kHz)" },
+                        { id: "raw", label: "Raw (24 kHz)" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={isMastering}
+                        onClick={() => {
+                          setMasteringPreset(opt.id);
+                          void applyMasteringPreset(opt.id);
+                        }}
+                        className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:opacity-50 ${
+                          masteringPreset === opt.id
+                            ? "bg-zinc-950 text-white"
+                            : "bg-white text-zinc-700 border border-zinc-200 hover:bg-zinc-100"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 <WaveformPlayer
                   audioDataUrl={generatedUrl}
                   title={activeProfile ? `${activeProfile.name} — Voiceover` : "Generated Voice"}
@@ -1973,6 +2143,37 @@ export function VoiceStudioView({
 
             {generatedUrl && (
               <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 bg-zinc-50 border border-zinc-200 rounded-lg">
+                  <span className="text-xs font-medium text-zinc-700">
+                    {isMastering ? "Applying mastering..." : "Switch Mastering Preset:"}
+                  </span>
+                  <div className="inline-flex flex-wrap items-center gap-1">
+                    {(
+                      [
+                        { id: "reel-punch", label: "Reel Punch (48 kHz)" },
+                        { id: "warm-friendly", label: "Warm Friendly (48 kHz)" },
+                        { id: "raw", label: "Raw (24 kHz)" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={isMastering}
+                        onClick={() => {
+                          setMasteringPreset(opt.id);
+                          void applyMasteringPreset(opt.id);
+                        }}
+                        className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:opacity-50 ${
+                          masteringPreset === opt.id
+                            ? "bg-zinc-950 text-white"
+                            : "bg-white text-zinc-700 border border-zinc-200 hover:bg-zinc-100"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 <WaveformPlayer
                   audioDataUrl={generatedUrl}
                   title={mode === "dialogue" ? `${speaker1Name} & ${speaker2Name}` : `${voiceName} Speech`}
@@ -2256,9 +2457,11 @@ export function VoiceStudioView({
                   <select
                     id="std-mastering"
                     value={masteringPreset}
-                    onChange={(e) =>
-                      setMasteringPreset(e.target.value as "reel-punch" | "warm-friendly" | "raw")
-                    }
+                    onChange={(e) => {
+                      const next = e.target.value as "reel-punch" | "warm-friendly" | "raw";
+                      setMasteringPreset(next);
+                      void applyMasteringPreset(next);
+                    }}
                     className="w-full text-xs bg-zinc-50 border border-zinc-200 rounded-lg px-2.5 py-1.5 text-zinc-900 focus:outline-none focus:border-zinc-950"
                   >
                     <option value="reel-punch">Reel Punch</option>

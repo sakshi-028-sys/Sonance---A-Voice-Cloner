@@ -1,9 +1,62 @@
 import { Mp3Encoder } from "@breezystack/lamejs";
 
+export function dataUrlToObjectUrl(dataUrl: string): string | null {
+  try {
+    const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/s);
+    if (!match) return null;
+    const mime = match[1];
+    const cleanB64 = match[2].replace(/\s+/g, "");
+    const bin = atob(cleanB64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return URL.createObjectURL(new Blob([bytes], { type: mime }));
+  } catch {
+    return null;
+  }
+}
+
+function dataUrlToArrayBuffer(dataUrl: string): ArrayBuffer | null {
+  try {
+    const b64Match = dataUrl.match(/^data:[^;]*;base64,(.+)$/s);
+    if (b64Match) {
+      const cleanB64 = b64Match[1].replace(/\s+/g, "");
+      const bin = atob(cleanB64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      return bytes.buffer;
+    }
+    if (dataUrl.startsWith("data:")) {
+      const commaIdx = dataUrl.indexOf(",");
+      if (commaIdx >= 0) {
+        const text = decodeURIComponent(dataUrl.slice(commaIdx + 1));
+        return new TextEncoder().encode(text).buffer;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function decodeAudioDataUrl(dataUrl: string): Promise<AudioBuffer> {
-  const response = await fetch(dataUrl);
-  const arrayBuffer = await response.arrayBuffer();
-  const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  if (!dataUrl) {
+    throw new Error("Audio data is empty.");
+  }
+  let arrayBuffer = dataUrlToArrayBuffer(dataUrl);
+  if (!arrayBuffer) {
+    const response = await fetch(dataUrl);
+    if (!response.ok) {
+      throw new Error(`Could not load audio (${response.status}).`);
+    }
+    arrayBuffer = await response.arrayBuffer();
+  }
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const ctx = new AudioCtx();
   try {
     return await ctx.decodeAudioData(arrayBuffer.slice(0));
@@ -129,15 +182,46 @@ export function encodeWavFromAudioBuffer(buffer: AudioBuffer): Blob {
   return new Blob([arrayBuffer], { type: "audio/wav" });
 }
 
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(reader.error || new Error("Failed to encode audio blob."));
+    reader.readAsDataURL(blob);
+  });
+}
+
 export async function masterVoiceWav(
   audioDataUrl: string,
   preset: "reel-punch" | "warm-friendly" | "raw",
   rateCalibration = 1.0
 ): Promise<{ dataUrl: string; durationSec: number }> {
   const inputBuffer = await decodeAudioDataUrl(audioDataUrl);
+  if (inputBuffer.length === 0 || inputBuffer.duration <= 0) {
+    throw new Error("Decoded audio is empty.");
+  }
+
   const safeRate = Math.min(1.12, Math.max(0.9, rateCalibration || 1.0));
-  if (preset === "raw" && Math.abs(safeRate - 1.0) < 0.005) {
-    return { dataUrl: audioDataUrl, durationSec: inputBuffer.duration };
+
+  // Raw preset: keep genuinely unprocessed audio (zero EQ, compression, or saturation)
+  if (preset === "raw") {
+    if (Math.abs(safeRate - 1.0) < 0.005) {
+      return { dataUrl: audioDataUrl, durationSec: inputBuffer.duration };
+    }
+    const rawRate = inputBuffer.sampleRate || 24000;
+    const rawFrames = Math.max(1, Math.ceil((inputBuffer.duration / safeRate) * rawRate));
+    const rawOffline = new OfflineAudioContext(1, rawFrames, rawRate);
+    const rawSrc = rawOffline.createBufferSource();
+    rawSrc.buffer = inputBuffer;
+    rawSrc.playbackRate.value = safeRate;
+    rawSrc.connect(rawOffline.destination);
+    rawSrc.start(0);
+    const rawRendered = await rawOffline.startRendering();
+    const rawBlob = encodeWavFromAudioBuffer(rawRendered);
+    return {
+      dataUrl: await blobToDataUrl(rawBlob),
+      durationSec: rawRendered.duration,
+    };
   }
 
   // Upsample mastering chain to 48 kHz for crisp high-frequency EQ & dynamics
@@ -149,49 +233,51 @@ export async function masterVoiceWav(
   source.buffer = inputBuffer;
   source.playbackRate.value = safeRate;
 
+  const isPunch = preset === "reel-punch";
+
   const highpass = offline.createBiquadFilter();
   highpass.type = "highpass";
-  highpass.frequency.value = preset === "reel-punch" ? 80 : 72;
+  highpass.frequency.value = isPunch ? 82 : 68;
   highpass.Q.value = 0.7;
 
   const warmth = offline.createBiquadFilter();
   warmth.type = "peaking";
-  warmth.frequency.value = preset === "reel-punch" ? 185 : 175;
-  warmth.Q.value = 0.9;
-  warmth.gain.value = preset === "reel-punch" ? 2.2 : 3.0;
+  warmth.frequency.value = isPunch ? 185 : 155;
+  warmth.Q.value = 0.85;
+  warmth.gain.value = isPunch ? 2.4 : 4.2;
 
   const mudCut = offline.createBiquadFilter();
   mudCut.type = "peaking";
-  mudCut.frequency.value = 300;
+  mudCut.frequency.value = isPunch ? 300 : 340;
   mudCut.Q.value = 1.2;
-  mudCut.gain.value = preset === "reel-punch" ? -1.8 : -1.0;
+  mudCut.gain.value = isPunch ? -2.0 : -1.2;
 
   const clarity = offline.createBiquadFilter();
   clarity.type = "peaking";
-  clarity.frequency.value = preset === "reel-punch" ? 3300 : 2800;
+  clarity.frequency.value = isPunch ? 3300 : 2400;
   clarity.Q.value = 1.05;
-  clarity.gain.value = preset === "reel-punch" ? 4.2 : 2.6;
+  clarity.gain.value = isPunch ? 4.4 : 1.6;
 
   const air = offline.createBiquadFilter();
   air.type = "highshelf";
-  air.frequency.value = preset === "reel-punch" ? 10000 : 9200;
-  air.gain.value = preset === "reel-punch" ? 2.8 : 1.8;
+  air.frequency.value = isPunch ? 10000 : 7500;
+  air.gain.value = isPunch ? 3.0 : -1.5;
 
   // Stage 1: Vocal Leveler — keeps ending syllables & punchlines open and consistent
   const leveler = offline.createDynamicsCompressor();
-  leveler.threshold.value = preset === "reel-punch" ? -24 : -21;
-  leveler.knee.value = 16;
-  leveler.ratio.value = preset === "reel-punch" ? 2.6 : 2.2;
-  leveler.attack.value = 0.015;
-  leveler.release.value = 0.22;
+  leveler.threshold.value = isPunch ? -24 : -19;
+  leveler.knee.value = isPunch ? 16 : 22;
+  leveler.ratio.value = isPunch ? 2.6 : 1.9;
+  leveler.attack.value = isPunch ? 0.014 : 0.025;
+  leveler.release.value = isPunch ? 0.22 : 0.28;
 
-  // Stage 2: Transient Punch Compressor — adds crisp Reel impact on pressure points
+  // Stage 2: Transient Punch Compressor (stronger on Reel Punch, gentle broadcast glue on Warm Friendly)
   const punchComp = offline.createDynamicsCompressor();
-  punchComp.threshold.value = preset === "reel-punch" ? -14 : -15;
-  punchComp.knee.value = 8;
-  punchComp.ratio.value = preset === "reel-punch" ? 4.0 : 3.0;
-  punchComp.attack.value = 0.003;
-  punchComp.release.value = 0.085;
+  punchComp.threshold.value = isPunch ? -14 : -16;
+  punchComp.knee.value = isPunch ? 8 : 14;
+  punchComp.ratio.value = isPunch ? 4.2 : 2.4;
+  punchComp.attack.value = isPunch ? 0.003 : 0.012;
+  punchComp.release.value = isPunch ? 0.085 : 0.16;
 
   source.connect(highpass);
   highpass.connect(warmth);
@@ -205,7 +291,7 @@ export async function masterVoiceWav(
   source.start(0);
   const rendered = await offline.startRendering();
 
-  // Trim excessive leading silence (> 45ms) so Opening Hook hits immediately on frame 1
+  // Trim excessive leading silence (> 60ms) so Opening Hook hits immediately on frame 1
   const rawChannel = rendered.getChannelData(0);
   const sr = rendered.sampleRate;
   let firstSpeechIdx = 0;
@@ -216,20 +302,19 @@ export async function masterVoiceWav(
     }
   }
   const trimmedLen = Math.max(1, rawChannel.length - firstSpeechIdx);
-  const outBuffer =
-    firstSpeechIdx > Math.floor(sr * 0.06)
-      ? (() => {
-          const b = offline.createBuffer(1, trimmedLen, sr);
-          b.copyToChannel(rawChannel.subarray(firstSpeechIdx), 0);
-          return b;
-        })()
-      : rendered;
+  let outBuffer: AudioBuffer = rendered;
+  if (firstSpeechIdx > Math.floor(sr * 0.06)) {
+    const trimmed = new AudioBuffer({ length: trimmedLen, numberOfChannels: 1, sampleRate: sr });
+    const dst = trimmed.getChannelData(0);
+    dst.set(rawChannel.subarray(firstSpeechIdx));
+    outBuffer = trimmed;
+  }
 
   const ch = outBuffer.getChannelData(0);
 
   // Windowed RMS Vocal Pressure Rider (45ms windows) for "reel-punch":
   // Keeps opening hook & ending punchline tail at full open volume without lifting silent pauses
-  if (preset === "reel-punch") {
+  if (isPunch) {
     const winSamples = Math.max(1, Math.floor(sr * 0.045));
     const numWin = Math.ceil(ch.length / winSamples);
     const winRms = new Float32Array(numWin);
@@ -256,16 +341,13 @@ export async function masterVoiceWav(
     for (let w = 0; w < numWin; w++) {
       const rms = winRms[w];
       if (rms <= 0.015) {
-        // Silence / micro-pause: keep clean
         winGain[w] = 1.0;
       } else {
-        // Boost softer opening syllables or final punchline drop-offs up to 1.48x
         const desired = Math.min(1.48, Math.max(0.86, targetRms / rms));
         winGain[w] = 1.0 + (desired - 1.0) * 0.65;
       }
     }
 
-    // Smooth gain envelope between windows to prevent pumping
     for (let i = 0; i < ch.length; i++) {
       const wFloat = i / winSamples;
       const w0 = Math.min(numWin - 1, Math.floor(wFloat));
@@ -276,32 +358,28 @@ export async function masterVoiceWav(
     }
   }
 
-  // Gentle saturation/soft-clip + peak normalization to -0.45 dB for full Reel loudness
+  // Gentle saturation/soft-clip (Reel Punch) or clean broadcast peak normalize (Warm Friendly)
   let peak = 0;
   for (let i = 0; i < ch.length; i++) {
     const abs = Math.abs(ch[i]);
     if (abs > peak) peak = abs;
   }
-  const makeupGain = preset === "reel-punch" ? 1.18 : 1.06;
-  const targetPeak = preset === "reel-punch" ? 0.95 : 0.9;
+  const makeupGain = isPunch ? 1.18 : 1.0;
+  const targetPeak = isPunch ? 0.95 : 0.86;
   if (peak > 0.001) {
     const baseGain = (targetPeak / peak) * makeupGain;
     for (let i = 0; i < ch.length; i++) {
       const x = ch[i] * baseGain;
-      ch[i] =
-        Math.abs(x) > 0.88
+      ch[i] = isPunch
+        ? Math.abs(x) > 0.88
           ? Math.sign(x) * (0.88 + 0.075 * Math.tanh((Math.abs(x) - 0.88) / 0.15))
-          : x;
+          : x
+        : Math.max(-0.92, Math.min(0.92, x));
     }
   }
 
   const wavBlob = encodeWavFromAudioBuffer(outBuffer);
-  const dataUrl = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(wavBlob);
-  });
+  const dataUrl = await blobToDataUrl(wavBlob);
 
   return { dataUrl, durationSec: outBuffer.duration };
 }

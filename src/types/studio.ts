@@ -98,6 +98,7 @@ export interface MixerSettings {
   musicFadeOutSec: number;
   musicOffsetSec: number;
   loopMusic: boolean;
+  voiceMastering?: "reel-punch" | "warm-friendly" | "raw";
 }
 
 export const STUDIO_VOICES: ReadonlyArray<{
