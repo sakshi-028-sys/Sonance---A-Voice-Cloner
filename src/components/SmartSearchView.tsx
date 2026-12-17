@@ -346,8 +346,8 @@ export function SmartSearchView({
     const { base64, dataUrl } = await fileToBase64(file);
     let finalBase64 = base64;
     let finalMime = file.type || "audio/mpeg";
-    if (base64.length > 10 * 1024 * 1024) {
-      const compact = await extractCompactWavForAnalysis(dataUrl, 24);
+    if (base64.length > 3 * 1024 * 1024) {
+      const compact = await extractCompactWavForAnalysis(dataUrl, 20);
       if (compact) {
         finalBase64 = compact.base64;
         finalMime = compact.mimeType;
@@ -508,7 +508,10 @@ export function SmartSearchView({
             type="file"
             accept="audio/*,.mp3,.wav,.m4a,.ogg"
             className="hidden"
-            onChange={(e) => handleAudioQueryPick(e.target.files?.[0])}
+            onChange={(e) => {
+              void handleAudioQueryPick(e.target.files?.[0]);
+              e.target.value = "";
+            }}
           />
           {queryAudioBase64 && (
             <button
@@ -538,7 +541,10 @@ export function SmartSearchView({
             type="file"
             accept="image/*"
             className="hidden"
-            onChange={(e) => handleImageQueryPick(e.target.files?.[0])}
+            onChange={(e) => {
+              void handleImageQueryPick(e.target.files?.[0]);
+              e.target.value = "";
+            }}
           />
           {queryImagePreview && (
             <div className="flex items-center gap-1.5">

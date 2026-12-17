@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { FolderOpen, Music, Play, Plus, RotateCcw, Search, Sliders, Sparkles, Square, Trash2, Upload, Volume2 } from "lucide-react";
+import { FolderOpen, Mic, Music, Play, Plus, RotateCcw, Search, Sliders, Sparkles, Square, Trash2, Upload, Volume2 } from "lucide-react";
 import {
   HINGLISH_REEL_PRESETS,
   STUDIO_VOICES,
   type DialogueTurn,
   type LibraryItem,
+  type SpeechBlock,
   type VoiceGender,
+  type VoiceMasteringPreset,
+  type VoiceMatchCandidate,
   type VoiceStyleProfile,
 } from "../types/studio";
 import {
@@ -15,6 +18,11 @@ import {
 } from "../utils/audioMixer";
 import { fileToBase64, formatDuration, getAudioDataUrl, stripDataUrlPrefix } from "../utils/audioStorage";
 import { safeFetchJson } from "../utils/apiClient";
+import {
+  formatMicError,
+  startMicRecording,
+  type ActiveMicSession,
+} from "../utils/micRecorder";
 import { CanvasWaveform } from "./CanvasWaveform";
 import { WaveformPlayer } from "./WaveformPlayer";
 
@@ -68,7 +76,7 @@ const STYLE_PRESETS = [
   "Crisp, confident product launch presenter",
 ];
 
-const VOCAL_CUES = ["<breath>", "<laugh>", "<gasp>", "|mhm|", "|yeah|"];
+const VOCAL_CUES = ["<breath>", "<laugh>", "<gasp>", "<sigh>", "|mhm|", "|yeah|"];
 
 export function VoiceStudioView({
   library,
@@ -88,15 +96,36 @@ export function VoiceStudioView({
   onSearchWithItem,
 }: VoiceStudioViewProps) {
   const refFileInputRef = useRef<HTMLInputElement | null>(null);
+  const micSessionRef = useRef<ActiveMicSession | null>(null);
 
   const [mode, setMode] = useState<"style-clone" | "single" | "voice-design" | "dialogue">(
     seedVoiceDirection?.mode || "style-clone"
   );
-  const [voiceName, setVoiceName] = useState<string>("Kore");
-  const [style, setStyle] = useState<string>("Clear, warm documentary narrator");
+  const [voiceName, setVoiceName] = useState<string>("en-us-fola");
+  const [voiceLabelOverride, setVoiceLabelOverride] = useState<string>("");
+  const [speechLanguage, setSpeechLanguage] = useState<string>("auto");
+  const [style, setStyle] = useState<string>("Clear and friendly, Medium pitch");
   const [text, setText] = useState<string>(
-    "Welcome to our studio session. Today we are pairing human-grade narration with bespoke atmospheric music, blended cleanly in one workspace."
+    "Is baar label aur parts dono sahi the. Phir dabbe se awaaz kyun aayi? Aaj hum isko studio level par clean aur crisp banayenge."
   );
+  const [useMultiBlock, setUseMultiBlock] = useState<boolean>(false);
+  const [speechBlocks, setSpeechBlocks] = useState<SpeechBlock[]>([
+    {
+      id: "blk-1",
+      text: "Is baar label aur parts dono sahi the. Phir dabbe se awaaz kyun aayi?",
+      style: "Clear and friendly, curious opening hook",
+    },
+    {
+      id: "blk-2",
+      text: "Phir usne tape uthayi. <breath> \"Ab meri baari hai. Awaaz bhi check kar li.\"",
+      style: "Confident, smiling punchline reveal",
+    },
+  ]);
+  const [showCatalogBrowser, setShowCatalogBrowser] = useState<boolean>(false);
+  const [catalogSearch, setCatalogSearch] = useState<string>("");
+  const [catalogLang, setCatalogLang] = useState<string>("all");
+  const [catalogResults, setCatalogResults] = useState<VoiceMatchCandidate[]>([]);
+  const [isLoadingCatalog, setIsLoadingCatalog] = useState<boolean>(false);
 
   // Style Clone state
   const [selectedProfileId, setSelectedProfileId] = useState<string>(
@@ -104,15 +133,19 @@ export function VoiceStudioView({
   );
   const [refFileName, setRefFileName] = useState<string>("");
   const [refSourceDataUrl, setRefSourceDataUrl] = useState<string>("");
+  const [isRecordingMic, setIsRecordingMic] = useState(false);
+  const [micRecordingSec, setMicRecordingSec] = useState(0);
   const [isAnalyzingStyle, setIsAnalyzingStyle] = useState(false);
   const [cloneScript, setCloneScript] = useState<string>(
     "Bhai, ek second ruko... Kya aapko pata hai ki aapki reel ki opening hook hi decide karti hai ki viewer rukega ya scroll karega? Aaj hum isko bilkul pro level par le jaayenge, aur result dekh ke aap khud bologe — yeh toh next level hai!"
   );
   const [matchCadence, setMatchCadence] = useState<boolean>(true);
-  const [qualityTier, setQualityTier] = useState<"auto" | "high-quota" | "live-studio">("auto");
+  const [qualityTier, setQualityTier] = useState<
+    "auto" | "studio-expressive" | "live-studio" | "neural-instant"
+  >("auto");
   const [genderFilter, setGenderFilter] = useState<"All" | VoiceGender>("All");
-  const [masteringPreset, setMasteringPreset] = useState<"reel-punch" | "warm-friendly" | "raw">(
-    voiceProfiles[0]?.recommendedMasteringPreset || "reel-punch"
+  const [masteringPreset, setMasteringPreset] = useState<VoiceMasteringPreset>(
+    voiceProfiles[0]?.recommendedMasteringPreset || "studio-pure"
   );
   const [isRehearsing, setIsRehearsing] = useState(false);
   const [rawGeneratedUrl, setRawGeneratedUrl] = useState<string>("");
@@ -128,18 +161,18 @@ export function VoiceStudioView({
   const [speaker1Voice, setSpeaker1Voice] = useState("Puck");
   const [speaker1Style, setSpeaker1Style] = useState("Enthusiastic, bright podcast host");
   const [speaker2Name, setSpeaker2Name] = useState("Sam");
-  const [speaker2Voice, setSpeaker2Voice] = useState("Kore");
-  const [speaker2Style, setSpeaker2Style] = useState("Curious, articulate co-host");
+  const [speaker2Voice, setSpeaker2Voice] = useState("en-us-fola");
+  const [speaker2Style, setSpeaker2Style] = useState("Clear and friendly co-host");
   const [turns, setTurns] = useState<DialogueTurn[]>([
     {
       id: "turn-1",
       speaker: "1",
-      text: "Welcome back! <breath> Today we are testing real-time voiceover and background scoring.",
+      text: "Welcome back! <breath> Today we are testing studio voiceover and background scoring.",
     },
     {
       id: "turn-2",
       speaker: "2",
-      text: "That's right, |yeah| having both voice synthesis and music ducking in one place saves hours.",
+      text: "That's right, |yeah| having both voice design and music ducking in one place saves hours.",
     },
   ]);
 
@@ -147,6 +180,7 @@ export function VoiceStudioView({
   const [isMastering, setIsMastering] = useState(false);
   const [isSuggestingMusic, setIsSuggestingMusic] = useState(false);
   const [error, setError] = useState("");
+  const [engineNotice, setEngineNotice] = useState("");
   const [generatedUrl, setGeneratedUrl] = useState("");
   const [generatedMeta, setGeneratedMeta] = useState("");
   const [savedItemId, setSavedItemId] = useState("");
@@ -167,12 +201,14 @@ export function VoiceStudioView({
   const [showDeletedTones, setShowDeletedTones] = useState(false);
   const allSavedVoiceProfiles = [...voiceProfiles, ...HINGLISH_REEL_PRESETS];
 
-  const getMasteringLabel = (preset: "reel-punch" | "warm-friendly" | "raw") =>
-    preset === "reel-punch"
-      ? "48 kHz Reel Punch Master"
-      : preset === "warm-friendly"
-        ? "48 kHz Warm Friendly Master"
-        : "24 kHz Raw Unprocessed";
+  const getMasteringLabel = (preset: VoiceMasteringPreset) =>
+    preset === "studio-pure"
+      ? "Google Studio Pure (48 kHz)"
+      : preset === "reel-punch"
+        ? "48 kHz Reel Punch Master"
+        : preset === "warm-friendly"
+          ? "48 kHz Warm Friendly Master"
+          : "24 kHz Raw Unprocessed";
 
   const stopLibraryPreview = () => {
     if (libraryPreviewAudioRef.current) {
@@ -382,8 +418,8 @@ export function VoiceStudioView({
 
       let data: AnalyzeStyleApiResponse;
       try {
-        // Cloud Run rejects HTTP bodies >32 MB with an HTML 413 page; fall back locally for oversized uncompacted media
-        if (!compact && payloadBase64.length > 18 * 1024 * 1024) {
+        // Keep payload safely under Netlify's 6 MB Lambda body limit
+        if (!compact && payloadBase64.length > 4 * 1024 * 1024) {
           throw new Error("Media payload exceeds live upload size limit.");
         }
         data = await safeFetchJson<AnalyzeStyleApiResponse>("/api/voice/analyze-style", {
@@ -431,9 +467,16 @@ export function VoiceStudioView({
           keyTextures: opts?.analysisHint?.keyTextures,
         });
         localProf.gender = acGender;
+        localProf.languageCode = "en-IN";
+        localProf.targetPitchHz = ac?.estimatedPitchHz;
+        localProf.pitchCalibrationSemitones = 0;
+        localProf.spectralTilt = ac?.spectralBrightness || "Balanced";
+        localProf.spectralProfile = ac
+          ? `${ac.spectralBrightness} · ~${ac.estimatedPitchHz} Hz F0`
+          : undefined;
         localProf.speechRateWpm = estWpm;
         localProf.rateCalibration = estWpm >= 174 ? 1.04 : estWpm <= 134 ? 0.96 : 1.0;
-        localProf.recommendedMasteringPreset = highEnergy ? "reel-punch" : "warm-friendly";
+        localProf.recommendedMasteringPreset = "studio-pure";
 
         onSaveVoiceProfile(localProf);
         if (opts?.sourceLibraryItemId) {
@@ -454,6 +497,7 @@ export function VoiceStudioView({
       const inferredGender: VoiceGender =
         p.gender === "Female" ||
         p.speakerGender === "Female" ||
+        lowerVoice === "en-us-fola" ||
         lowerVoice === "kore" ||
         lowerVoice === "zephyr" ||
         lowerVoice === "aoede" ||
@@ -462,7 +506,7 @@ export function VoiceStudioView({
           ? "Female"
           : "Male";
 
-      const fallbackVoice = inferredGender === "Female" ? "en-in-commercial-2" : "en-in-commercial-1";
+      const fallbackVoice = inferredGender === "Female" ? "en-us-fola" : "en-in-commercial-1";
       const chosenVoice = p.closestPrebuiltVoice || fallbackVoice;
       const studioMeta = STUDIO_VOICES.find((v) => v.name === chosenVoice);
 
@@ -470,6 +514,16 @@ export function VoiceStudioView({
         id: `vprofile-${Date.now()}`,
         name: p.profileName || fileName,
         gender: inferredGender,
+        languageCode: p.languageCode || (p.languageMix?.toLowerCase().includes("hindi") ? "en-IN" : "en-US"),
+        targetPitchHz: typeof p.targetPitchHz === "number" ? p.targetPitchHz : compact?.acoustics?.estimatedPitchHz,
+        pitchCalibrationSemitones:
+          typeof p.pitchCalibrationSemitones === "number" ? p.pitchCalibrationSemitones : 0,
+        spectralTilt: p.spectralTilt || compact?.acoustics?.spectralBrightness || "Balanced",
+        spectralProfile:
+          p.spectralProfile ||
+          (compact?.acoustics
+            ? `${compact.acoustics.spectralBrightness} · ~${compact.acoustics.estimatedPitchHz} Hz F0`
+            : undefined),
         sourceFileName: fileName,
         sourceMimeType: mimeType,
         closestPrebuiltVoice: chosenVoice,
@@ -492,7 +546,7 @@ export function VoiceStudioView({
         pauseAndRhythmPattern: p.pauseAndRhythmPattern || "",
         punchlineImpact: p.punchlineImpact || "",
         wordClarityNotes: p.wordClarityNotes || "",
-        recommendedMasteringPreset: p.recommendedMasteringPreset || "reel-punch",
+        recommendedMasteringPreset: p.recommendedMasteringPreset || "studio-pure",
         speechRateWpm: p.speechRateWpm || 155,
         referenceTranscript: p.referenceTranscript || opts?.transcriptHint || "",
         createdAt: Date.now(),
@@ -629,8 +683,61 @@ export function VoiceStudioView({
   }, [library]);
 
   useEffect(() => {
+    if (!isRecordingMic) {
+      setMicRecordingSec(0);
+      return;
+    }
+    const id = setInterval(() => {
+      setMicRecordingSec((s) => s + 1);
+    }, 1000);
+    return () => clearInterval(id);
+  }, [isRecordingMic]);
+
+  useEffect(() => {
+    if (!showCatalogBrowser) return;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setIsLoadingCatalog(true);
+      try {
+        const params = new URLSearchParams();
+        if (catalogLang !== "all") params.set("lang", catalogLang);
+        if (genderFilter !== "All") params.set("gender", genderFilter);
+        if (catalogSearch.trim()) params.set("q", catalogSearch.trim());
+        const res = await safeFetchJson<{
+          voices: Array<{
+            id: string;
+            displayName: string;
+            gender: VoiceGender;
+            languageCode: string;
+            pitch: string;
+            description: string;
+          }>;
+        }>(`/api/voices/catalog?${params.toString()}`);
+        if (!cancelled) {
+          setCatalogResults(
+            (res.voices || []).map((v) => ({
+              ...v,
+              similarityScore: 98,
+            }))
+          );
+        }
+      } catch {
+        if (!cancelled) setCatalogResults([]);
+      } finally {
+        if (!cancelled) setIsLoadingCatalog(false);
+      }
+    }, 220);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [showCatalogBrowser, catalogLang, genderFilter, catalogSearch]);
+
+  useEffect(() => {
     return () => {
       stopLibraryPreview();
+      micSessionRef.current?.cancel();
+      micSessionRef.current = null;
       if (rateDebounceRef.current) {
         clearTimeout(rateDebounceRef.current);
       }
@@ -639,6 +746,35 @@ export function VoiceStudioView({
       }
     };
   }, []);
+
+  const toggleStyleCloneMic = async () => {
+    if (isRecordingMic) {
+      const session = micSessionRef.current;
+      micSessionRef.current = null;
+      setIsRecordingMic(false);
+      if (!session) return;
+      try {
+        const rec = await session.stop();
+        await analyzeStyleFromBase64(rec.base64, rec.mimeType, rec.fileName, {
+          dataUrl: rec.dataUrl,
+        });
+      } catch (err) {
+        setError(formatMicError(err));
+      }
+      return;
+    }
+
+    setError("");
+    try {
+      const session = await startMicRecording();
+      micSessionRef.current = session;
+      setIsRecordingMic(true);
+    } catch (err) {
+      micSessionRef.current = null;
+      setIsRecordingMic(false);
+      setError(formatMicError(err));
+    }
+  };
 
   const handleToggleLibraryPreview = async () => {
     if (isPreviewingLibrary) {
@@ -803,9 +939,11 @@ export function VoiceStudioView({
   };
 
   const applyMasteringPreset = async (
-    preset: "reel-punch" | "warm-friendly" | "raw",
+    preset: VoiceMasteringPreset,
     rawUrlOverride?: string,
-    rateCalibrationOverride?: number
+    rateCalibrationOverride?: number,
+    pitchSemitonesOverride?: number,
+    spectralTiltOverride?: "Warm/Deep" | "Balanced" | "Bright/Crisp"
   ) => {
     const sourceUrl = rawUrlOverride || rawGeneratedUrl || generatedUrl;
     if (!sourceUrl) return;
@@ -816,10 +954,18 @@ export function VoiceStudioView({
     const reqId = ++masteringReqIdRef.current;
     const rate =
       rateCalibrationOverride ?? (mode === "style-clone" ? activeProfile?.rateCalibration ?? 1.0 : 1.0);
+    const pitch =
+      pitchSemitonesOverride ?? (mode === "style-clone" ? activeProfile?.pitchCalibrationSemitones ?? 0 : 0);
+    const spectral =
+      spectralTiltOverride ?? (mode === "style-clone" ? activeProfile?.spectralTilt : undefined);
     setIsMastering(true);
     setError("");
     try {
-      const mastered = await masterVoiceWav(sourceUrl, preset, rate);
+      const mastered = await masterVoiceWav(sourceUrl, preset, {
+        rateCalibration: rate,
+        pitchSemitones: pitch,
+        spectralMatch: spectral,
+      });
       if (reqId !== masteringReqIdRef.current) return;
 
       setGeneratedUrl(mastered.dataUrl);
@@ -836,7 +982,7 @@ export function VoiceStudioView({
 
       if (savedItem) {
         const baseTags = savedItem.tags.filter(
-          (t) => t !== "reel-punch" && t !== "warm-friendly" && t !== "raw"
+          (t) => t !== "studio-pure" && t !== "reel-punch" && t !== "warm-friendly" && t !== "raw"
         );
         const updatedSubtitle = (() => {
           const parts = savedItem.subtitle.split(" · ");
@@ -881,12 +1027,16 @@ export function VoiceStudioView({
 
     setIsGenerating(true);
     setError("");
+    setEngineNotice("");
     setAdaptedScriptPreview("");
 
     try {
       const data = await safeFetchJson<{
         audioDataUrl: string;
         adaptedScript?: string;
+        engineLabel?: string;
+        languageUsed?: string;
+        fallbackReason?: string;
         embedding?: number[];
       }>("/api/voice/clone-generate", {
         method: "POST",
@@ -894,6 +1044,7 @@ export function VoiceStudioView({
         body: JSON.stringify({
           script: cloneScript,
           voiceName: activeProfile.closestPrebuiltVoice,
+          languageCode: activeProfile.languageCode || "auto",
           accentAndTimbre: activeProfile.accentAndTimbre || "",
           voiceDesignStyle: activeProfile.voiceDesignStyle,
           hookVoiceDesignStyle: activeProfile.hookVoiceDesignStyle,
@@ -908,17 +1059,22 @@ export function VoiceStudioView({
           pauseAndRhythmPattern: activeProfile.pauseAndRhythmPattern,
           punchlineImpact: activeProfile.punchlineImpact,
           wordClarityNotes: activeProfile.wordClarityNotes,
+          speechRateWpm: activeProfile.speechRateWpm || 156,
+          pitchCalibrationSemitones: activeProfile.pitchCalibrationSemitones || 0,
           matchCadence,
           qualityTier,
         }),
       });
 
+      if (data.fallbackReason) {
+        setEngineNotice(data.fallbackReason);
+      }
       setRawGeneratedUrl(data.audioDataUrl);
-      const mastered = await masterVoiceWav(
-        data.audioDataUrl,
-        masteringPreset,
-        activeProfile.rateCalibration || 1.0
-      );
+      const mastered = await masterVoiceWav(data.audioDataUrl, masteringPreset, {
+        rateCalibration: activeProfile.rateCalibration || 1.0,
+        pitchSemitones: activeProfile.pitchCalibrationSemitones || 0,
+        spectralMatch: activeProfile.spectralTilt,
+      });
       setGeneratedUrl(mastered.dataUrl);
 
       if (data.adaptedScript) {
@@ -926,9 +1082,10 @@ export function VoiceStudioView({
       }
 
       const presetLabel = getMasteringLabel(masteringPreset);
-
       const voiceLabel = activeProfile.closestVoiceLabel || activeProfile.closestPrebuiltVoice;
-      const subtitle = `${activeProfile.name} · ${voiceLabel} · ${presetLabel}`;
+      const enginePart = data.engineLabel ? ` · ${data.engineLabel}` : "";
+      const langPart = data.languageUsed ? ` · ${data.languageUsed}` : "";
+      const subtitle = `${activeProfile.name} · ${voiceLabel}${enginePart}${langPart} · ${presetLabel}`;
       setGeneratedMeta(subtitle);
 
       const newId = `voice-${Date.now()}`;
@@ -968,11 +1125,20 @@ export function VoiceStudioView({
   const handleGenerateSpeech = async () => {
     setIsGenerating(true);
     setError("");
+    setEngineNotice("");
     setAdaptedScriptPreview("");
 
     try {
+      const blocksPayload =
+        mode !== "dialogue" && useMultiBlock
+          ? speechBlocks.filter((b) => b.text.trim()).map((b) => ({ text: b.text.trim(), style: b.style.trim() }))
+          : [];
+
       const data = await safeFetchJson<{
         audioDataUrl: string;
+        engineLabel?: string;
+        languageUsed?: string;
+        fallbackReason?: string;
         embedding?: number[];
       }>("/api/tts/generate", {
         method: "POST",
@@ -982,6 +1148,8 @@ export function VoiceStudioView({
           text,
           voiceName,
           style,
+          language: speechLanguage,
+          blocks: blocksPayload,
           qualityTier,
           speaker1Name,
           speaker1Voice,
@@ -996,22 +1164,35 @@ export function VoiceStudioView({
         }),
       });
 
+      if (data.fallbackReason) {
+        setEngineNotice(data.fallbackReason);
+      }
       setRawGeneratedUrl(data.audioDataUrl);
       const mastered = await masterVoiceWav(data.audioDataUrl, masteringPreset);
       setGeneratedUrl(mastered.dataUrl);
       const durationSec = mastered.durationSec;
 
       const selectedVoiceMeta = STUDIO_VOICES.find((v) => v.name === voiceName);
+      const displayVoice = selectedVoiceMeta?.label || voiceLabelOverride || voiceName;
       const presetLabel = getMasteringLabel(masteringPreset);
+      const enginePart = data.engineLabel ? ` · ${data.engineLabel}` : "";
+      const langPart = data.languageUsed ? ` · ${data.languageUsed}` : "";
       const title =
         mode === "dialogue"
           ? `${speaker1Name} & ${speaker2Name} Dialogue`
-          : `${voiceName} (${selectedVoiceMeta?.gender || "Studio"}) Voiceover`;
+          : `${displayVoice} Voiceover`;
       const subtitle =
         mode === "dialogue"
-          ? `Dual Dialogue · ${speaker1Voice} & ${speaker2Voice} · ${presetLabel}`
-          : `${voiceName} (${selectedVoiceMeta?.gender || ""}) · ${style || "Natural"} · ${presetLabel}`;
+          ? `Dual Dialogue · ${speaker1Voice} & ${speaker2Voice}${enginePart} · ${presetLabel}`
+          : `${displayVoice}${enginePart}${langPart} · ${presetLabel}`;
       setGeneratedMeta(subtitle);
+
+      const scriptTranscript =
+        mode === "dialogue"
+          ? turns.map((t) => `${t.speaker === "1" ? speaker1Name : speaker2Name}: ${t.text}`).join(" ")
+          : useMultiBlock
+            ? speechBlocks.map((b) => b.text).join(" ")
+            : text;
 
       const newId = `voice-${Date.now()}`;
       const newItem: LibraryItem = {
@@ -1019,17 +1200,14 @@ export function VoiceStudioView({
         kind: "voice",
         title,
         subtitle,
-        promptOrTranscript:
-          mode === "dialogue"
-            ? turns.map((t) => `${t.speaker === "1" ? speaker1Name : speaker2Name}: ${t.text}`).join(" ")
-            : text,
+        promptOrTranscript: scriptTranscript,
         tags: [
           mode,
           voiceName.toLowerCase(),
           (selectedVoiceMeta?.gender || "").toLowerCase(),
           "voiceover",
           masteringPreset,
-        ],
+        ].filter(Boolean),
         createdAt: Date.now(),
         durationSec,
         mimeType: "audio/wav",
@@ -1055,7 +1233,9 @@ export function VoiceStudioView({
         ? cloneScript
         : mode === "dialogue"
           ? turns.map((t) => t.text).join(" ")
-          : text;
+          : useMultiBlock
+            ? speechBlocks.map((b) => b.text).join(" ")
+            : text;
     if (!scriptText.trim()) return;
 
     const currentStyle =
@@ -1080,7 +1260,6 @@ export function VoiceStudioView({
         onSendToMusic(data.prompt, data.bpm || 96);
         return;
       }
-      // If Gemini rate-limited, compute a tailored local music blueprint cleanly
       const lower = `${scriptText} ${currentStyle}`.toLowerCase();
       const isEnergetic = lower.includes("reel") || lower.includes("hook") || lower.includes("fast") || lower.includes("bhai");
       const isCinematic = lower.includes("drama") || lower.includes("story") || lower.includes("cinematic");
@@ -1109,11 +1288,25 @@ export function VoiceStudioView({
       setIsRehearsing(false);
       return;
     }
-    const scriptToRead = mode === "style-clone" ? cloneScript : text;
-    if (!scriptToRead.trim()) return;
+    const scriptToRead =
+      mode === "style-clone"
+        ? cloneScript
+        : mode === "dialogue"
+          ? turns.map((t) => `${t.speaker === "1" ? speaker1Name : speaker2Name}: ${t.text}`).join(". ")
+          : useMultiBlock
+            ? speechBlocks.map((b) => b.text).join(". ")
+            : text;
+    if (!scriptToRead.trim()) {
+      setError("Enter a script first to run offline speech rehearsal.");
+      return;
+    }
 
+    setError("");
     synth.cancel();
-    const cleaned = scriptToRead.replace(/<breath>|<laugh>|<gasp>|\|mhm\||\|yeah\|/gi, ", ");
+    if (synth.paused) {
+      synth.resume();
+    }
+    const cleaned = scriptToRead.replace(/<breath>|<laugh>|<gasp>|<sigh>|\|mhm\||\|yeah\|/gi, ", ");
     const utterance = new SpeechSynthesisUtterance(cleaned);
     const voices = synth.getVoices();
     const preferred =
@@ -1137,6 +1330,10 @@ export function VoiceStudioView({
       );
     } else if (mode === "style-clone") {
       setCloneScript((prev) => `${prev.trim()} ${cue}`);
+    } else if (useMultiBlock && speechBlocks.length > 0) {
+      setSpeechBlocks((prev) =>
+        prev.map((b, i) => (i === prev.length - 1 ? { ...b, text: `${b.text} ${cue}`.trim() } : b))
+      );
     } else {
       setText((prev) => `${prev.trim()} ${cue}`);
     }
@@ -1244,6 +1441,33 @@ export function VoiceStudioView({
         </div>
       )}
 
+      {engineNotice && (
+        <div className="border border-amber-200 bg-amber-50 text-amber-950 rounded-xl px-4 py-2.5 text-xs flex items-center justify-between gap-2">
+          <span>{engineNotice}</span>
+          <button
+            type="button"
+            onClick={() => setEngineNotice("")}
+            className="text-amber-800 hover:text-amber-950 font-medium cursor-pointer shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {error && (
+        <div className="border border-red-200 bg-red-50 text-red-800 rounded-xl px-4 py-3 text-sm flex flex-wrap items-center justify-between gap-3">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => onSendToMusic("Hinglish reel background groove with warm Rhodes and punchy bass", 96)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-zinc-950 hover:bg-zinc-800 rounded-lg transition-colors cursor-pointer shrink-0"
+          >
+            <Music className="w-3.5 h-3.5" />
+            Open Unlimited Local BG Music Studio
+          </button>
+        </div>
+      )}
+
       {mode === "style-clone" ? (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
           {/* Left: Reference Upload + Style DNA */}
@@ -1260,23 +1484,47 @@ export function VoiceStudioView({
                 </div>
               </div>
 
-              <button
-                type="button"
-                disabled={isAnalyzingStyle}
-                onClick={() => refFileInputRef.current?.click()}
-                className="w-full py-3 px-4 border border-dashed border-zinc-300 hover:border-zinc-500 bg-zinc-50 rounded-lg text-sm font-medium text-zinc-800 flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
-              >
-                <Upload className="w-4 h-4" />
-                {isAnalyzingStyle
-                  ? `Extracting Style from ${refFileName}...`
-                  : "Upload Reference MP3 or MP4"}
-              </button>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  disabled={isAnalyzingStyle || isRecordingMic}
+                  onClick={() => refFileInputRef.current?.click()}
+                  className="w-full py-3 px-3 border border-dashed border-zinc-300 hover:border-zinc-500 bg-zinc-50 rounded-lg text-xs font-medium text-zinc-800 flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Upload className="w-4 h-4 shrink-0" />
+                  <span className="truncate">
+                    {isAnalyzingStyle
+                      ? `Extracting ${refFileName}...`
+                      : "Upload MP3 / MP4"}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isAnalyzingStyle}
+                  onClick={() => void toggleStyleCloneMic()}
+                  className={`w-full py-3 px-3 border rounded-lg text-xs font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50 ${
+                    isRecordingMic
+                      ? "bg-red-600 text-white border-red-600 hover:bg-red-700"
+                      : "bg-white text-zinc-800 border-zinc-200 hover:bg-zinc-50"
+                  }`}
+                >
+                  {isRecordingMic ? <Square className="w-4 h-4 shrink-0" /> : <Mic className="w-4 h-4 shrink-0" />}
+                  <span>
+                    {isRecordingMic
+                      ? `Stop & Clone (${formatDuration(micRecordingSec)})`
+                      : "Record Mic Voice"}
+                  </span>
+                </button>
+              </div>
               <input
                 ref={refFileInputRef}
                 type="file"
                 accept="audio/*,video/mp4,video/webm,video/quicktime,.mp3,.mp4,.wav,.m4a,.ogg,.webm,.mov"
                 className="hidden"
-                onChange={(e) => handleReferenceFilePick(e.target.files?.[0])}
+                onChange={(e) => {
+                  void handleReferenceFilePick(e.target.files?.[0]);
+                  e.target.value = "";
+                }}
               />
 
               {libraryAudioItems.length > 0 && (
@@ -1536,6 +1784,14 @@ export function VoiceStudioView({
                   </div>
                 </div>
 
+                {(activeProfile.spectralProfile || activeProfile.languageCode) && (
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-600 bg-zinc-50 border border-zinc-200 rounded-lg px-3 py-1.5">
+                    <span className="font-medium text-zinc-900">Voiceprint:</span>
+                    <span>{activeProfile.languageCode || "en-IN"}</span>
+                    {activeProfile.spectralProfile && <span>· {activeProfile.spectralProfile}</span>}
+                  </div>
+                )}
+
                 <div className="space-y-3 text-xs">
                   {activeProfile.voiceCandidates && activeProfile.voiceCandidates.length > 0 && (
                     <div>
@@ -1622,37 +1878,110 @@ export function VoiceStudioView({
                     </select>
                   </div>
 
-                  <div>
-                    <div className="flex items-center justify-between gap-2 mb-1">
-                      <label htmlFor="clone-rate-cal" className="text-zinc-500">
-                        Cadence & Pitch Calibration
-                      </label>
-                      <span className="font-mono text-[11px] text-zinc-700 tabular-nums">
-                        {(activeProfile.rateCalibration || 1.0).toFixed(2)}x
-                      </span>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <label htmlFor="clone-rate-cal" className="text-zinc-500">
+                          Cadence Speed
+                        </label>
+                        <span className="font-mono text-[11px] text-zinc-700 tabular-nums">
+                          {(activeProfile.rateCalibration || 1.0).toFixed(2)}x
+                        </span>
+                      </div>
+                      <input
+                        id="clone-rate-cal"
+                        type="range"
+                        min={0.92}
+                        max={1.1}
+                        step={0.01}
+                        value={activeProfile.rateCalibration || 1.0}
+                        onChange={(e) => {
+                          const rate = Number(e.target.value);
+                          const updated = { ...activeProfile, rateCalibration: rate };
+                          setActiveProfile(updated);
+                          if (!updated.isBuiltInPreset) onSaveVoiceProfile(updated);
+                          const srcUrl = rawGeneratedUrl || generatedUrl;
+                          if (srcUrl) {
+                            if (rateDebounceRef.current) clearTimeout(rateDebounceRef.current);
+                            rateDebounceRef.current = setTimeout(() => {
+                              void applyMasteringPreset(masteringPreset, srcUrl, rate);
+                            }, 160);
+                          }
+                        }}
+                        className="w-full accent-zinc-950 cursor-pointer"
+                      />
                     </div>
-                    <input
-                      id="clone-rate-cal"
-                      type="range"
-                      min={0.92}
-                      max={1.1}
-                      step={0.01}
-                      value={activeProfile.rateCalibration || 1.0}
+
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <label htmlFor="clone-pitch-cal" className="text-zinc-500">
+                          Vocal Pitch Lock
+                        </label>
+                        <span className="font-mono text-[11px] text-zinc-700 tabular-nums">
+                          {(activeProfile.pitchCalibrationSemitones || 0) >= 0 ? "+" : ""}
+                          {(activeProfile.pitchCalibrationSemitones || 0).toFixed(1)} st
+                        </span>
+                      </div>
+                      <input
+                        id="clone-pitch-cal"
+                        type="range"
+                        min={-2.5}
+                        max={2.5}
+                        step={0.1}
+                        value={activeProfile.pitchCalibrationSemitones || 0}
+                        onChange={(e) => {
+                          const pitch = Number(e.target.value);
+                          const updated = { ...activeProfile, pitchCalibrationSemitones: pitch };
+                          setActiveProfile(updated);
+                          if (!updated.isBuiltInPreset) onSaveVoiceProfile(updated);
+                          const srcUrl = rawGeneratedUrl || generatedUrl;
+                          if (srcUrl) {
+                            if (rateDebounceRef.current) clearTimeout(rateDebounceRef.current);
+                            rateDebounceRef.current = setTimeout(() => {
+                              void applyMasteringPreset(
+                                masteringPreset,
+                                srcUrl,
+                                updated.rateCalibration || 1.0,
+                                pitch,
+                                updated.spectralTilt
+                              );
+                            }, 180);
+                          }
+                        }}
+                        className="w-full accent-orange-600 cursor-pointer"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label htmlFor="clone-spectral-tilt" className="text-zinc-500 block mb-1">
+                      Timbre Tone Match
+                    </label>
+                    <select
+                      id="clone-spectral-tilt"
+                      value={activeProfile.spectralTilt || "Balanced"}
                       onChange={(e) => {
-                        const rate = Number(e.target.value);
-                        const updated = { ...activeProfile, rateCalibration: rate };
+                        const tilt = e.target.value as "Warm/Deep" | "Balanced" | "Bright/Crisp";
+                        const updated = { ...activeProfile, spectralTilt: tilt };
                         setActiveProfile(updated);
                         if (!updated.isBuiltInPreset) onSaveVoiceProfile(updated);
                         const srcUrl = rawGeneratedUrl || generatedUrl;
                         if (srcUrl) {
-                          if (rateDebounceRef.current) clearTimeout(rateDebounceRef.current);
-                          rateDebounceRef.current = setTimeout(() => {
-                            void applyMasteringPreset(masteringPreset, srcUrl, rate);
-                          }, 160);
+                          void applyMasteringPreset(
+                            masteringPreset,
+                            srcUrl,
+                            updated.rateCalibration || 1.0,
+                            updated.pitchCalibrationSemitones || 0,
+                            tilt
+                          );
                         }
                       }}
-                      className="w-full accent-zinc-950 cursor-pointer"
-                    />
+                      className="w-full text-xs text-zinc-900 bg-zinc-50 border border-zinc-200 rounded-lg px-2.5 py-2 focus:outline-none focus:border-zinc-950"
+                    >
+                      <option value="Warm/Deep">Warm & Deep Chest Resonance</option>
+                      <option value="Balanced">Balanced Natural Studio Match</option>
+                      <option value="Bright/Crisp">Bright & Crisp Front Presence</option>
+                    </select>
                   </div>
 
                   <div>
@@ -1855,12 +2184,13 @@ export function VoiceStudioView({
                     id="mastering-preset"
                     value={masteringPreset}
                     onChange={(e) => {
-                      const next = e.target.value as "reel-punch" | "warm-friendly" | "raw";
+                      const next = e.target.value as VoiceMasteringPreset;
                       setMasteringPreset(next);
                       void applyMasteringPreset(next);
                     }}
                     className="text-xs bg-zinc-50 border border-zinc-200 rounded-lg px-2.5 py-1.5 text-zinc-900 focus:outline-none focus:border-zinc-950"
                   >
+                    <option value="studio-pure">Google Studio Pure (48 kHz Native)</option>
                     <option value="reel-punch">Reel Punch (48 kHz EQ + Comp)</option>
                     <option value="warm-friendly">Warm Friendly Broadcast</option>
                     <option value="raw">Raw Unprocessed (24 kHz)</option>
@@ -1871,19 +2201,26 @@ export function VoiceStudioView({
               <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-zinc-100">
                 <div className="flex items-center gap-2">
                   <label htmlFor="quality-tier" className="text-xs text-zinc-500 shrink-0">
-                    TTS Engine:
+                    Voice Engine:
                   </label>
                   <select
                     id="quality-tier"
                     value={qualityTier}
                     onChange={(e) =>
-                      setQualityTier(e.target.value as "auto" | "high-quota" | "live-studio")
+                      setQualityTier(
+                        e.target.value as
+                          | "auto"
+                          | "studio-expressive"
+                          | "live-studio"
+                          | "neural-instant"
+                      )
                     }
                     className="text-xs bg-zinc-50 border border-zinc-200 rounded-lg px-2.5 py-1.5 text-zinc-900 focus:outline-none focus:border-zinc-950"
                   >
-                    <option value="auto">Auto (3-Engine Smart Fallback)</option>
-                    <option value="live-studio">Live Studio (Bypasses Daily TTS Cap)</option>
-                    <option value="high-quota">High-Quota Fast (Flash-Lite TTS)</option>
+                    <option value="auto">Unlimited Auto (Gemini Live AI → Neural HD)</option>
+                    <option value="live-studio">Gemini 4 Live Studio (Flagship)</option>
+                    <option value="studio-expressive">Gemini 3.8 Live Studio</option>
+                    <option value="neural-instant">Instant Neural HD (Fastest)</option>
                   </select>
                 </div>
 
@@ -1892,7 +2229,7 @@ export function VoiceStudioView({
                   onClick={handleBrowserRehearse}
                   className="px-3 py-1.5 text-xs font-medium text-zinc-700 bg-zinc-100 hover:bg-zinc-200 rounded-lg transition-colors cursor-pointer"
                 >
-                  {isRehearsing ? "Stop Offline Rehearsal" : "Offline Script Rehearsal (0 Quota)"}
+                  {isRehearsing ? "Stop Rehearsal" : "Quick Script Preview"}
                 </button>
               </div>
 
@@ -1939,20 +2276,6 @@ export function VoiceStudioView({
               </button>
             </div>
 
-            {error && (
-              <div className="border border-red-200 bg-red-50 text-red-800 rounded-xl px-4 py-3 text-sm space-y-2">
-                <div>{error}</div>
-                <button
-                  type="button"
-                  onClick={() => onSendToMusic("Hinglish reel background groove with warm Rhodes and punchy bass", 96)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-zinc-950 hover:bg-zinc-800 rounded-lg transition-colors cursor-pointer"
-                >
-                  <Music className="w-3.5 h-3.5" />
-                  Open Unlimited Local BG Music Studio
-                </button>
-              </div>
-            )}
-
             {adaptedScriptPreview && (
               <div className="border border-zinc-200 bg-white rounded-xl p-5 space-y-2">
                 <div className="text-xs font-medium text-zinc-500">
@@ -1973,8 +2296,9 @@ export function VoiceStudioView({
                   <div className="inline-flex flex-wrap items-center gap-1">
                     {(
                       [
+                        { id: "studio-pure", label: "Studio Pure (AI Studio)" },
                         { id: "reel-punch", label: "Reel Punch (48 kHz)" },
-                        { id: "warm-friendly", label: "Warm Friendly (48 kHz)" },
+                        { id: "warm-friendly", label: "Warm Friendly" },
                         { id: "raw", label: "Raw (24 kHz)" },
                       ] as const
                     ).map((opt) => (
@@ -2045,38 +2369,146 @@ export function VoiceStudioView({
           <div className="lg:col-span-7 space-y-5">
             {mode !== "dialogue" ? (
               <div className="border border-zinc-200 bg-white rounded-xl p-6 space-y-4">
-                <div className="flex items-center justify-between gap-4">
-                  <label htmlFor="tts-script" className="text-sm font-semibold text-zinc-950">
-                    Script
-                  </label>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <label htmlFor="tts-script" className="text-sm font-semibold text-zinc-950">
+                      {useMultiBlock ? "Screenplay Speech Blocks" : "Script"}
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!useMultiBlock) {
+                          const lines = text
+                            .split(/\n+/)
+                            .map((l) => l.trim())
+                            .filter(Boolean);
+                          if (lines.length >= 2) {
+                            setSpeechBlocks(
+                              lines.map((l, idx) => ({
+                                id: `blk-${Date.now()}-${idx}`,
+                                text: l,
+                                style,
+                              }))
+                            );
+                          } else if (text.trim()) {
+                            setSpeechBlocks([
+                              { id: `blk-${Date.now()}-0`, text: text.trim(), style },
+                            ]);
+                          }
+                          setUseMultiBlock(true);
+                        } else {
+                          setText(speechBlocks.map((b) => b.text).filter(Boolean).join("\n\n"));
+                          setUseMultiBlock(false);
+                        }
+                      }}
+                      className={`px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors cursor-pointer ${
+                        useMultiBlock
+                          ? "bg-zinc-950 text-white border-zinc-950"
+                          : "bg-zinc-50 text-zinc-700 border-zinc-200 hover:bg-zinc-100"
+                      }`}
+                    >
+                      {useMultiBlock ? "Single Script Mode" : "Multi-Block Screenplay"}
+                    </button>
+                  </div>
                   <span className="font-mono text-xs text-zinc-400 tabular-nums">
-                    {text.length} chars
+                    {useMultiBlock
+                      ? `${speechBlocks.reduce((acc, b) => acc + b.text.length, 0)} chars · ${speechBlocks.length} blocks`
+                      : `${text.length} chars`}
                   </span>
                 </div>
-                <textarea
-                  id="tts-script"
-                  rows={7}
-                  value={text}
-                  onChange={(e) => setText(e.target.value)}
-                  placeholder="Type or paste your narration script here..."
-                  className="w-full text-sm text-zinc-900 bg-zinc-50 border border-zinc-200 rounded-lg p-3.5 focus:outline-none focus:border-zinc-950 leading-relaxed resize-y"
-                />
 
-                {mode === "voice-design" && (
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <span className="text-xs text-zinc-500">Insert vocal cue:</span>
-                    {VOCAL_CUES.map((cue) => (
-                      <button
-                        key={cue}
-                        type="button"
-                        onClick={() => insertCue(cue)}
-                        className="px-2.5 py-1 text-xs font-mono text-zinc-700 bg-zinc-100 hover:bg-zinc-200 rounded-md transition-colors cursor-pointer"
+                {!useMultiBlock ? (
+                  <textarea
+                    id="tts-script"
+                    rows={7}
+                    value={text}
+                    onChange={(e) => setText(e.target.value)}
+                    placeholder="Type or paste your Hinglish, Hindi, or English script here..."
+                    className="w-full text-sm text-zinc-900 bg-zinc-50 border border-zinc-200 rounded-lg p-3.5 focus:outline-none focus:border-zinc-950 leading-relaxed resize-y"
+                  />
+                ) : (
+                  <div className="space-y-3">
+                    {speechBlocks.map((blk, idx) => (
+                      <div
+                        key={blk.id}
+                        className="border border-zinc-200 bg-zinc-50/70 rounded-lg p-3 space-y-2"
                       >
-                        {cue}
-                      </button>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold text-zinc-700">
+                            Block {idx + 1} · {STUDIO_VOICES.find((v) => v.name === voiceName)?.label || voiceLabelOverride || voiceName}
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={blk.style}
+                              onChange={(e) =>
+                                setSpeechBlocks((prev) =>
+                                  prev.map((x) =>
+                                    x.id === blk.id ? { ...x, style: e.target.value } : x
+                                  )
+                                )
+                              }
+                              placeholder="Block delivery style (e.g. curious, smiling, intense)..."
+                              className="text-[11px] bg-white border border-zinc-200 rounded px-2 py-1 w-56 focus:outline-none focus:border-zinc-950"
+                            />
+                            {speechBlocks.length > 1 && (
+                              <button
+                                type="button"
+                                aria-label="Remove speech block"
+                                onClick={() =>
+                                  setSpeechBlocks((prev) => prev.filter((x) => x.id !== blk.id))
+                                }
+                                className="p-1 text-zinc-400 hover:text-red-600 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        <textarea
+                          rows={2}
+                          value={blk.text}
+                          onChange={(e) =>
+                            setSpeechBlocks((prev) =>
+                              prev.map((x) =>
+                                x.id === blk.id ? { ...x, text: e.target.value } : x
+                              )
+                            )
+                          }
+                          placeholder={`Line ${idx + 1}...`}
+                          className="w-full text-sm text-zinc-900 bg-white border border-zinc-200 rounded-md p-2.5 focus:outline-none focus:border-zinc-950 resize-y"
+                        />
+                      </div>
                     ))}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSpeechBlocks((prev) => [
+                          ...prev,
+                          { id: `blk-${Date.now()}`, text: "", style },
+                        ])
+                      }
+                      className="w-full py-2 border border-dashed border-zinc-300 hover:border-zinc-500 rounded-lg text-xs font-medium text-zinc-700 flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add speech block
+                    </button>
                   </div>
                 )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <span className="text-xs text-zinc-500">+ Expression:</span>
+                  {VOCAL_CUES.map((cue) => (
+                    <button
+                      key={cue}
+                      type="button"
+                      onClick={() => insertCue(cue)}
+                      className="px-2.5 py-1 text-xs font-mono text-zinc-700 bg-zinc-100 hover:bg-zinc-200 rounded-md transition-colors cursor-pointer"
+                    >
+                      {cue}
+                    </button>
+                  ))}
+                </div>
               </div>
             ) : (
               <div className="border border-zinc-200 bg-white rounded-xl p-6 space-y-4">
@@ -2162,12 +2594,6 @@ export function VoiceStudioView({
               </div>
             )}
 
-            {error && (
-              <div className="border border-red-200 bg-red-50 text-red-800 rounded-xl px-4 py-3 text-sm">
-                {error}
-              </div>
-            )}
-
             {generatedUrl && (
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 bg-zinc-50 border border-zinc-200 rounded-lg">
@@ -2177,8 +2603,9 @@ export function VoiceStudioView({
                   <div className="inline-flex flex-wrap items-center gap-1">
                     {(
                       [
+                        { id: "studio-pure", label: "Studio Pure (AI Studio)" },
                         { id: "reel-punch", label: "Reel Punch (48 kHz)" },
-                        { id: "warm-friendly", label: "Warm Friendly (48 kHz)" },
+                        { id: "warm-friendly", label: "Warm Friendly" },
                         { id: "raw", label: "Raw (24 kHz)" },
                       ] as const
                     ).map((opt) => (
@@ -2271,7 +2698,7 @@ export function VoiceStudioView({
                   </div>
                 </div>
 
-                <div className="space-y-2">
+                <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
                   {STUDIO_VOICES.filter(
                     (v) => genderFilter === "All" || v.gender === genderFilter
                   ).map((voice) => {
@@ -2280,7 +2707,10 @@ export function VoiceStudioView({
                       <button
                         key={voice.name}
                         type="button"
-                        onClick={() => setVoiceName(voice.name)}
+                        onClick={() => {
+                          setVoiceName(voice.name);
+                          setVoiceLabelOverride("");
+                        }}
                         className={`w-full text-left px-3.5 py-2.5 rounded-lg border transition-colors cursor-pointer flex items-center justify-between gap-3 ${
                           selected
                             ? "border-zinc-950 bg-zinc-950 text-white"
@@ -2312,13 +2742,92 @@ export function VoiceStudioView({
                   })}
                 </div>
 
+                <div className="pt-2 border-t border-zinc-100 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-zinc-700">
+                      Full Google Voice Catalog (400+ en-IN / hi-IN / Studio)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowCatalogBrowser((v) => !v)}
+                      className="text-xs font-medium text-orange-600 hover:text-orange-700 cursor-pointer"
+                    >
+                      {showCatalogBrowser ? "Hide Browser" : "Browse All"}
+                    </button>
+                  </div>
+                  {showCatalogBrowser && (
+                    <div className="space-y-2 bg-zinc-50 border border-zinc-200 rounded-lg p-2.5">
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          value={catalogSearch}
+                          onChange={(e) => setCatalogSearch(e.target.value)}
+                          placeholder="Search Fola, Hinglish, Hindi, podcast..."
+                          className="flex-1 min-w-0 text-xs bg-white border border-zinc-200 rounded px-2 py-1.5 focus:outline-none focus:border-zinc-950"
+                        />
+                        <select
+                          aria-label="Filter Google voice catalog language"
+                          value={catalogLang}
+                          onChange={(e) => setCatalogLang(e.target.value)}
+                          className="text-xs bg-white border border-zinc-200 rounded px-2 py-1.5 focus:outline-none focus:border-zinc-950"
+                        >
+                          <option value="all">All</option>
+                          <option value="en-IN">en-IN</option>
+                          <option value="hi-IN">hi-IN</option>
+                          <option value="en-US">en-US</option>
+                          <option value="en-GB">en-GB</option>
+                        </select>
+                      </div>
+                      <div className="max-h-40 overflow-y-auto space-y-1">
+                        {isLoadingCatalog ? (
+                          <div className="text-[11px] text-zinc-500 py-2 text-center">
+                            Loading Google voice registry...
+                          </div>
+                        ) : catalogResults.length === 0 ? (
+                          <div className="text-[11px] text-zinc-500 py-2 text-center">
+                            No matching voices found.
+                          </div>
+                        ) : (
+                          catalogResults.slice(0, 40).map((cv) => {
+                            const active = voiceName === cv.id;
+                            return (
+                              <button
+                                key={cv.id}
+                                type="button"
+                                onClick={() => {
+                                  setVoiceName(cv.id);
+                                  setVoiceLabelOverride(`${cv.displayName} (${cv.languageCode})`);
+                                }}
+                                className={`w-full text-left px-2.5 py-1.5 rounded border text-[11px] transition-colors cursor-pointer ${
+                                  active
+                                    ? "bg-zinc-950 text-white border-zinc-950"
+                                    : "bg-white text-zinc-800 border-zinc-200 hover:bg-zinc-100"
+                                }`}
+                              >
+                                <div className="font-semibold truncate">
+                                  {cv.displayName} · {cv.gender} · {cv.languageCode} · {cv.pitch} pitch
+                                </div>
+                                {cv.description && (
+                                  <div className={`truncate ${active ? "text-zinc-300" : "text-zinc-500"}`}>
+                                    {cv.description}
+                                  </div>
+                                )}
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 <div className="space-y-2 pt-2 border-t border-zinc-100">
                   <label htmlFor="library-voice-apply" className="text-xs font-medium text-zinc-700 block">
                     Apply Saved / Cloned / Hinglish Library Voice DNA ({allSavedVoiceProfiles.length})
                   </label>
                   <select
                     id="library-voice-apply"
-                    defaultValue=""
+                    value=""
                     onChange={(e) => {
                       const picked = [...allSavedVoiceProfiles, ...deletedVoiceProfiles].find(
                         (p) => p.id === e.target.value
@@ -2336,6 +2845,9 @@ export function VoiceStudioView({
                       );
                       setActiveProfile(picked);
                       setSelectedProfileId(picked.id);
+                      setCloneBanner(
+                        `Applied library voice DNA "${picked.name}" (${picked.closestVoiceLabel || picked.closestPrebuiltVoice}).`
+                      );
                     }}
                     className="w-full text-xs text-zinc-900 bg-zinc-50 border border-zinc-200 rounded-lg px-2.5 py-2 focus:outline-none focus:border-zinc-950"
                   >
@@ -2459,39 +2971,64 @@ export function VoiceStudioView({
             )}
 
             <div className="pt-2 border-t border-zinc-100 space-y-2.5">
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div>
+                  <label htmlFor="std-lang" className="text-[11px] text-zinc-500 block mb-1">
+                    Accent / Language
+                  </label>
+                  <select
+                    id="std-lang"
+                    value={speechLanguage}
+                    onChange={(e) => setSpeechLanguage(e.target.value)}
+                    className="w-full text-xs bg-zinc-50 border border-zinc-200 rounded-lg px-2 py-1.5 text-zinc-900 focus:outline-none focus:border-zinc-950"
+                  >
+                    <option value="auto">Auto Detect (Hinglish/EN)</option>
+                    <option value="en-IN">en-IN (Indian Hinglish)</option>
+                    <option value="hi-IN">hi-IN (Hindi)</option>
+                    <option value="en-US">en-US (English US)</option>
+                    <option value="en-GB">en-GB (English UK)</option>
+                  </select>
+                </div>
                 <div>
                   <label htmlFor="std-quality-tier" className="text-[11px] text-zinc-500 block mb-1">
-                    TTS Engine
+                    Voice Engine
                   </label>
                   <select
                     id="std-quality-tier"
                     value={qualityTier}
                     onChange={(e) =>
-                      setQualityTier(e.target.value as "auto" | "high-quota" | "live-studio")
+                      setQualityTier(
+                        e.target.value as
+                          | "auto"
+                          | "studio-expressive"
+                          | "live-studio"
+                          | "neural-instant"
+                      )
                     }
-                    className="w-full text-xs bg-zinc-50 border border-zinc-200 rounded-lg px-2.5 py-1.5 text-zinc-900 focus:outline-none focus:border-zinc-950"
+                    className="w-full text-xs bg-zinc-50 border border-zinc-200 rounded-lg px-2 py-1.5 text-zinc-900 focus:outline-none focus:border-zinc-950"
                   >
-                    <option value="auto">Auto (3-Engine Fallback)</option>
-                    <option value="live-studio">Live Studio (High-Limit)</option>
-                    <option value="high-quota">High-Quota Fast</option>
+                    <option value="auto">Unlimited Auto</option>
+                    <option value="live-studio">Gemini 4 Live Studio</option>
+                    <option value="studio-expressive">Gemini 3.8 Live Studio</option>
+                    <option value="neural-instant">Instant Neural HD</option>
                   </select>
                 </div>
                 <div>
                   <label htmlFor="std-mastering" className="text-[11px] text-zinc-500 block mb-1">
-                    48 kHz Mastering
+                    Audio Finish
                   </label>
                   <select
                     id="std-mastering"
                     value={masteringPreset}
                     onChange={(e) => {
-                      const next = e.target.value as "reel-punch" | "warm-friendly" | "raw";
+                      const next = e.target.value as VoiceMasteringPreset;
                       setMasteringPreset(next);
                       void applyMasteringPreset(next);
                     }}
-                    className="w-full text-xs bg-zinc-50 border border-zinc-200 rounded-lg px-2.5 py-1.5 text-zinc-900 focus:outline-none focus:border-zinc-950"
+                    className="w-full text-xs bg-zinc-50 border border-zinc-200 rounded-lg px-2 py-1.5 text-zinc-900 focus:outline-none focus:border-zinc-950"
                   >
-                    <option value="reel-punch">Reel Punch</option>
+                    <option value="studio-pure">Studio Pure (AI Studio)</option>
+                    <option value="reel-punch">Reel Punch (48 kHz)</option>
                     <option value="warm-friendly">Warm Friendly</option>
                     <option value="raw">Raw (24 kHz)</option>
                   </select>
@@ -2499,14 +3036,23 @@ export function VoiceStudioView({
               </div>
             </div>
 
-            <button
-              type="button"
-              disabled={isGenerating}
-              onClick={handleGenerateSpeech}
-              className="w-full py-3 px-4 text-sm font-medium text-white bg-zinc-950 hover:bg-zinc-800 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
-            >
-              {isGenerating ? "Synthesizing Audio..." : "Generate Speech"}
-            </button>
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <button
+                type="button"
+                onClick={handleBrowserRehearse}
+                className="px-3.5 py-3 text-xs font-medium text-zinc-700 bg-zinc-100 hover:bg-zinc-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+              >
+                {isRehearsing ? "Stop Preview" : "Quick Script Preview"}
+              </button>
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={handleGenerateSpeech}
+                className="flex-1 py-3 px-4 text-sm font-medium text-white bg-zinc-950 hover:bg-zinc-800 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
+              >
+                {isGenerating ? "Synthesizing Audio..." : "Generate Speech"}
+              </button>
+            </div>
           </div>
         </div>
       )}

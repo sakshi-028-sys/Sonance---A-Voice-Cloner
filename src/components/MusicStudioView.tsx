@@ -124,7 +124,9 @@ export function MusicStudioView({
     allVoiceProfiles[0]?.id || ""
   );
   const [voiceScript, setVoiceScript] = useState<string>("");
-  const [qualityTier, setQualityTier] = useState<"auto" | "high-quota" | "live-studio">("auto");
+  const [qualityTier, setQualityTier] = useState<
+    "auto" | "studio-expressive" | "live-studio" | "neural-instant"
+  >("auto");
   const [duckingDb, setDuckingDb] = useState<number>(-14);
 
   const [refImagePreview, setRefImagePreview] = useState<string>("");
@@ -431,6 +433,7 @@ export function MusicStudioView({
         body: JSON.stringify({
           script: voiceScript,
           voiceName: activeVoiceProfile.closestPrebuiltVoice,
+          languageCode: activeVoiceProfile.languageCode || "auto",
           accentAndTimbre: activeVoiceProfile.accentAndTimbre || "",
           voiceDesignStyle: activeVoiceProfile.voiceDesignStyle,
           hookVoiceDesignStyle: activeVoiceProfile.hookVoiceDesignStyle,
@@ -445,6 +448,8 @@ export function MusicStudioView({
           pauseAndRhythmPattern: activeVoiceProfile.pauseAndRhythmPattern,
           punchlineImpact: activeVoiceProfile.punchlineImpact,
           wordClarityNotes: activeVoiceProfile.wordClarityNotes,
+          speechRateWpm: activeVoiceProfile.speechRateWpm || 156,
+          pitchCalibrationSemitones: activeVoiceProfile.pitchCalibrationSemitones || 0,
           matchCadence: true,
           qualityTier,
         }),
@@ -453,7 +458,12 @@ export function MusicStudioView({
       setRenderStepLabel("2/3 Mastering 48 kHz voice & recreating matched BG music...");
       const masteredVoice = await masterVoiceWav(
         voiceData.audioDataUrl,
-        activeVoiceProfile.recommendedMasteringPreset || "reel-punch"
+        activeVoiceProfile.recommendedMasteringPreset || "reel-punch",
+        {
+          rateCalibration: activeVoiceProfile.rateCalibration || 1.0,
+          pitchSemitones: activeVoiceProfile.pitchCalibrationSemitones || 0,
+          spectralMatch: activeVoiceProfile.spectralTilt,
+        }
       );
       const voiceBuffer = await decodeAudioDataUrl(masteredVoice.dataUrl);
 
@@ -920,18 +930,25 @@ export function MusicStudioView({
                         </div>
 
                         <div className="flex items-center gap-2">
-                          <span className="text-[11px] text-zinc-500">TTS Quota Tier:</span>
+                          <span className="text-[11px] text-zinc-500">Voice Engine:</span>
                           <select
                             aria-label="TTS quality tier"
                             value={qualityTier}
                             onChange={(e) =>
-                              setQualityTier(e.target.value as "auto" | "high-quota" | "live-studio")
+                              setQualityTier(
+                                e.target.value as
+                                  | "auto"
+                                  | "studio-expressive"
+                                  | "live-studio"
+                                  | "neural-instant"
+                              )
                             }
                             className="text-[11px] bg-white border border-zinc-200 rounded-md px-2 py-1 text-zinc-900 focus:outline-none"
                           >
-                            <option value="auto">Auto (3-Engine Smart Fallback)</option>
-                            <option value="live-studio">Live Studio (Bypasses Daily TTS Cap)</option>
-                            <option value="high-quota">High-Quota Fast Lite</option>
+                            <option value="auto">Auto (4-Engine Unlimited Cascade)</option>
+                            <option value="live-studio">Gemini 4 Live Studio (Flagship)</option>
+                            <option value="studio-expressive">Gemini 3.8 Live Studio</option>
+                            <option value="neural-instant">Instant Neural HD (Unlimited Backup)</option>
                           </select>
                         </div>
                       </div>
@@ -1037,7 +1054,10 @@ export function MusicStudioView({
                     type="file"
                     accept="image/*"
                     className="hidden"
-                    onChange={(e) => handleImagePick(e.target.files?.[0])}
+                    onChange={(e) => {
+                      void handleImagePick(e.target.files?.[0]);
+                      e.target.value = "";
+                    }}
                   />
 
                   {refImagePreview && (
@@ -1223,7 +1243,8 @@ export function MusicStudioView({
                   setSynthStyle(style);
                   setInstrumentTexture(tex);
                   setSynthBpm(bpm);
-                  if (engineMode === "local-synth" && !includeVoiceover) {
+                  if (!includeVoiceover) {
+                    setEngineMode("local-synth");
                     void renderLocalSynthTrack(
                       style,
                       bpm,

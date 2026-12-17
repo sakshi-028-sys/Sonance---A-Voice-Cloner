@@ -229,17 +229,83 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
+export interface VoiceCloneCalibration {
+  rateCalibration?: number;
+  pitchSemitones?: number;
+  spectralMatch?: "Warm/Deep" | "Balanced" | "Bright/Crisp";
+}
+
+function olaStretchMono(input: Float32Array, sampleRate: number, stretchRatio: number): Float32Array {
+  if (Math.abs(stretchRatio - 1.0) < 0.01 || input.length < sampleRate * 0.1) {
+    return input;
+  }
+  const winSize = Math.max(256, Math.round(sampleRate * 0.028));
+  const synthesisHop = Math.max(64, Math.floor(winSize / 4));
+  const analysisHop = Math.max(32, synthesisHop / stretchRatio);
+  const outLength = Math.max(1, Math.round(input.length * stretchRatio));
+  const output = new Float32Array(outLength + winSize);
+  const norm = new Float32Array(outLength + winSize);
+
+  const hann = new Float32Array(winSize);
+  for (let i = 0; i < winSize; i++) {
+    hann[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (winSize - 1)));
+  }
+
+  let readPos = 0;
+  let writePos = 0;
+  while (writePos < outLength && Math.floor(readPos) < input.length) {
+    const r0 = Math.floor(readPos);
+    const frac = readPos - r0;
+    for (let i = 0; i < winSize; i++) {
+      const idx = r0 + i;
+      const s0 = idx < input.length ? input[idx] : 0;
+      const s1 = idx + 1 < input.length ? input[idx + 1] : s0;
+      const sample = (s0 + (s1 - s0) * frac) * hann[i];
+      output[writePos + i] += sample;
+      norm[writePos + i] += hann[i];
+    }
+    readPos += analysisHop;
+    writePos += synthesisHop;
+  }
+
+  const trimmed = new Float32Array(outLength);
+  for (let i = 0; i < outLength; i++) {
+    trimmed[i] = norm[i] > 1e-4 ? output[i] / norm[i] : output[i];
+  }
+  return trimmed;
+}
+
 export async function masterVoiceWav(
   audioDataUrl: string,
-  preset: "reel-punch" | "warm-friendly" | "raw",
-  rateCalibration = 1.0
+  preset: "studio-pure" | "reel-punch" | "warm-friendly" | "raw",
+  rateOrCalibration: number | VoiceCloneCalibration = 1.0
 ): Promise<{ dataUrl: string; durationSec: number }> {
   const inputBuffer = await decodeAudioDataUrl(audioDataUrl);
   if (inputBuffer.length === 0 || inputBuffer.duration <= 0) {
     throw new Error("Decoded audio is empty.");
   }
 
-  const safeRate = Math.min(1.12, Math.max(0.9, rateCalibration || 1.0));
+  const cal: VoiceCloneCalibration =
+    typeof rateOrCalibration === "number"
+      ? { rateCalibration: rateOrCalibration }
+      : rateOrCalibration || {};
+  const safeRate = Math.min(1.12, Math.max(0.9, cal.rateCalibration || 1.0));
+  const safePitchSemitones = Math.min(3.0, Math.max(-3.0, cal.pitchSemitones || 0));
+  const pitchFactor = Math.abs(safePitchSemitones) >= 0.12 ? Math.pow(2, safePitchSemitones / 12) : 1.0;
+
+  let workingBuffer: AudioBuffer = inputBuffer;
+  if (preset !== "raw" && pitchFactor !== 1.0) {
+    const stretchedMono = olaStretchMono(inputBuffer.getChannelData(0), inputBuffer.sampleRate, pitchFactor);
+    const stretchBuf = new AudioBuffer({
+      length: stretchedMono.length,
+      numberOfChannels: 1,
+      sampleRate: inputBuffer.sampleRate,
+    });
+    stretchBuf.getChannelData(0).set(stretchedMono);
+    workingBuffer = stretchBuf;
+  }
+
+  const effectivePlaybackRate = safeRate * (preset !== "raw" ? pitchFactor : 1.0);
 
   // Raw preset: keep genuinely unprocessed audio (zero EQ, compression, or saturation)
   if (preset === "raw") {
@@ -262,14 +328,76 @@ export async function masterVoiceWav(
     };
   }
 
+  // Studio Pure: Google AI Studio native quality (zero compression/clipping, 35Hz DC filter + optional clone timbre shelf)
+  if (preset === "studio-pure") {
+    const pureRate = 48000;
+    const pureFrames = Math.max(1, Math.ceil((workingBuffer.duration / effectivePlaybackRate) * pureRate));
+    const pureOffline = new OfflineAudioContext(1, pureFrames, pureRate);
+    const pureSrc = pureOffline.createBufferSource();
+    pureSrc.buffer = workingBuffer;
+    pureSrc.playbackRate.value = effectivePlaybackRate;
+
+    const subFilter = pureOffline.createBiquadFilter();
+    subFilter.type = "highpass";
+    subFilter.frequency.value = 35;
+    subFilter.Q.value = 0.7;
+
+    let tailNode: AudioNode = subFilter;
+    pureSrc.connect(subFilter);
+
+    if (cal.spectralMatch === "Warm/Deep") {
+      const chest = pureOffline.createBiquadFilter();
+      chest.type = "peaking";
+      chest.frequency.value = 165;
+      chest.Q.value = 0.8;
+      chest.gain.value = 2.0;
+      const soften = pureOffline.createBiquadFilter();
+      soften.type = "highshelf";
+      soften.frequency.value = 6500;
+      soften.gain.value = -1.6;
+      tailNode.connect(chest);
+      chest.connect(soften);
+      tailNode = soften;
+    } else if (cal.spectralMatch === "Bright/Crisp") {
+      const presence = pureOffline.createBiquadFilter();
+      presence.type = "peaking";
+      presence.frequency.value = 3600;
+      presence.Q.value = 0.9;
+      presence.gain.value = 2.1;
+      tailNode.connect(presence);
+      tailNode = presence;
+    }
+
+    tailNode.connect(pureOffline.destination);
+    pureSrc.start(0);
+    const pureRendered = await pureOffline.startRendering();
+    const ch = pureRendered.getChannelData(0);
+    let peak = 0;
+    for (let i = 0; i < ch.length; i++) {
+      const a = Math.abs(ch[i]);
+      if (a > peak) peak = a;
+    }
+    if (peak > 0.001) {
+      const gain = Math.min(1.35, 0.89 / peak);
+      for (let i = 0; i < ch.length; i++) {
+        ch[i] = Math.max(-0.96, Math.min(0.96, ch[i] * gain));
+      }
+    }
+    const pureBlob = encodeWavFromAudioBuffer(pureRendered);
+    return {
+      dataUrl: await blobToDataUrl(pureBlob),
+      durationSec: pureRendered.duration,
+    };
+  }
+
   // Upsample mastering chain to 48 kHz for crisp high-frequency EQ & dynamics
   const targetRate = 48000;
-  const frameCount = Math.max(1, Math.ceil((inputBuffer.duration / safeRate) * targetRate));
+  const frameCount = Math.max(1, Math.ceil((workingBuffer.duration / effectivePlaybackRate) * targetRate));
   const offline = new OfflineAudioContext(1, frameCount, targetRate);
 
   const source = offline.createBufferSource();
-  source.buffer = inputBuffer;
-  source.playbackRate.value = safeRate;
+  source.buffer = workingBuffer;
+  source.playbackRate.value = effectivePlaybackRate;
 
   const isPunch = preset === "reel-punch";
 
@@ -556,17 +684,23 @@ export interface CompactAcousticStats {
   pauseRatio: number;
   openingEnergyRatio: number;
   estimatedPitchHz: number;
+  pitchSpreadHz: number;
   estimatedGender: "Male" | "Female";
+  spectralBrightness: "Warm/Deep" | "Balanced" | "Bright/Crisp";
 }
 
-function estimateVoicedPitchHz(samples: Float32Array, sampleRate: number, overallRms: number): number {
+function estimateVoicedPitchStats(
+  samples: Float32Array,
+  sampleRate: number,
+  overallRms: number
+): { medianHz: number; spreadHz: number } {
   const frameSize = Math.floor(sampleRate * 0.04); // 40ms frame
   const minLag = Math.floor(sampleRate / 320); // 320 Hz max pitch
   const maxLag = Math.floor(sampleRate / 75); // 75 Hz min pitch
   const pitches: number[] = [];
   const step = Math.floor(sampleRate * 0.08); // hop 80ms
 
-  for (let start = 0; start + frameSize < samples.length && pitches.length < 40; start += step) {
+  for (let start = 0; start + frameSize < samples.length && pitches.length < 48; start += step) {
     let energy = 0;
     for (let i = 0; i < frameSize; i++) {
       const s = samples[start + i];
@@ -601,9 +735,12 @@ function estimateVoicedPitchHz(samples: Float32Array, sampleRate: number, overal
     }
   }
 
-  if (pitches.length === 0) return 145;
+  if (pitches.length === 0) return { medianHz: 145, spreadHz: 24 };
   pitches.sort((a, b) => a - b);
-  return Math.round(pitches[Math.floor(pitches.length / 2)]);
+  const medianHz = Math.round(pitches[Math.floor(pitches.length / 2)]);
+  const p20 = pitches[Math.floor(pitches.length * 0.2)];
+  const p80 = pitches[Math.floor(pitches.length * 0.8)];
+  return { medianHz, spreadHz: Math.max(6, Math.round(p80 - p20)) };
 }
 
 export async function extractCompactWavForAnalysis(
@@ -676,8 +813,12 @@ export async function extractCompactWavForAnalysis(
     const pauseRatio = silentWins / numWins;
     const onsetRatePerSec = speechTransitions / clipDuration;
     const openingEnergyRatio = rms > 0.001 ? openingRms / rms : 1;
-    const estimatedPitchHz = estimateVoicedPitchHz(samples, targetRate, rms);
+    const pitchStats = estimateVoicedPitchStats(samples, targetRate, rms);
+    const estimatedPitchHz = pitchStats.medianHz;
+    const pitchSpreadHz = pitchStats.spreadHz;
     const estimatedGender: "Male" | "Female" = estimatedPitchHz >= 168 ? "Female" : "Male";
+    const spectralBrightness: "Warm/Deep" | "Balanced" | "Bright/Crisp" =
+      zcrHz > 1400 ? "Bright/Crisp" : zcrHz < 720 ? "Warm/Deep" : "Balanced";
 
     const wavBlob = encodeWavFromAudioBuffer(rendered);
     const wavDataUrl = await new Promise<string>((resolve, reject) => {
@@ -701,7 +842,9 @@ export async function extractCompactWavForAnalysis(
         pauseRatio: Number(pauseRatio.toFixed(2)),
         openingEnergyRatio: Number(openingEnergyRatio.toFixed(2)),
         estimatedPitchHz,
+        pitchSpreadHz,
         estimatedGender,
+        spectralBrightness,
       },
     };
   } catch {

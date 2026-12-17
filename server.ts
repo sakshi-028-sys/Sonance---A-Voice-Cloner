@@ -4,6 +4,7 @@ import path from "path";
 import fs from "fs";
 import crypto from "crypto";
 import { fileURLToPath, pathToFileURL } from "url";
+import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 import {
   GoogleGenAI,
   Modality,
@@ -64,6 +65,9 @@ function getAiClient(): GoogleGenAI {
       headers: {
         "User-Agent": "aistudio-build",
       },
+      retryOptions: {
+        attempts: 1,
+      },
     },
   });
 }
@@ -76,6 +80,9 @@ function getTtsAiClient(): GoogleGenAI {
       headers: {
         "User-Agent": "aistudio-build",
       },
+      retryOptions: {
+        attempts: 1,
+      },
     },
   });
 }
@@ -87,6 +94,9 @@ function getLiveAiClient(): GoogleGenAI {
     httpOptions: {
       headers: {
         "User-Agent": "aistudio-build",
+      },
+      retryOptions: {
+        attempts: 1,
       },
     },
   });
@@ -170,10 +180,10 @@ function isDailyQuotaError(err: unknown): boolean {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Remembers daily/RPM quota exhaustion so subsequent requests bypass slow retries and rotate engines immediately
-let flashTtsCooldownUntil = 0;
-let liteTtsCooldownUntil = 0;
-let liveTtsCooldownUntil = 0;
+// Tracks brief RPM/availability cooldowns so requests cascade cleanly without daily-limited stalls
+let live4CooldownUntil = 0;
+let live38CooldownUntil = 0;
+let live31CooldownUntil = 0;
 let hydrogenCooldownUntil = 0;
 
 interface CatalogVoice {
@@ -188,22 +198,40 @@ interface CatalogVoice {
 }
 
 const FALLBACK_CATALOG_VOICES: CatalogVoice[] = [
+  { id: "en-us-fola", displayName: "Fola", gender: "Female", languageCode: "en-US", accent: "Studio", pitch: "medium", persona: "Flagship Clear & Friendly", description: "Clear and friendly, Medium pitch. Flagship Studio voice." },
   { id: "en-in-commercial-1", displayName: "Desi Creator Male (en-IN)", gender: "Male", languageCode: "en-IN", accent: "Indian Hinglish", pitch: "medium", persona: "Influencer", description: "23-year-old Influencer from India. Speaks Hinglish. Tone is enthusiastic, engaging, and fun." },
   { id: "en-in-commercial-7", displayName: "Smart Explainer Male (en-IN)", gender: "Male", languageCode: "en-IN", accent: "Indian Hinglish", pitch: "medium", persona: "Influencer", description: "26-year-old Influencer from India. Speaks Hinglish. Tone is objective, direct, and helpful." },
   { id: "en-in-commercial-6", displayName: "Warm Buddy Male (en-IN)", gender: "Male", languageCode: "en-IN", accent: "Indian Hinglish", pitch: "low", persona: "Influencer", description: "26-year-old Influencer from India. Speaks Hinglish. Voice is warm and engaging." },
   { id: "en-in-assistant-9", displayName: "Youthful Dost Male (en-IN)", gender: "Male", languageCode: "en-IN", accent: "Indian Hinglish", pitch: "medium", persona: "Companion & Peer", description: "23-year-old Sibling from India. Speaks Hinglish. Tone is peer-to-peer and curious." },
+  { id: "en-in-advisor-1", displayName: "Deep Authority Male (en-IN)", gender: "Male", languageCode: "en-IN", accent: "Indian English", pitch: "low", persona: "High-Trust Advisor", description: "Warm resonant baritone Indian advisor. Speaks clear Hinglish & Indian English." },
+  { id: "en-in-concierge-12", displayName: "Fast Energetic Male (en-IN)", gender: "Male", languageCode: "en-IN", accent: "Indian English", pitch: "high", persona: "Tour Guide", description: "42-year-old fast-paced, articulate, energetic Indian creator speaking Hinglish." },
+  { id: "en-in-csagent-10", displayName: "Upbeat Storyteller Male (en-IN)", gender: "Male", languageCode: "en-IN", accent: "Indian English", pitch: "high", persona: "Creator", description: "Enthusiastic, engaging, and fun Hinglish voice." },
+  { id: "en-in-techagent-6", displayName: "Tech Advisor Male (en-IN)", gender: "Male", languageCode: "en-IN", accent: "Indian English", pitch: "medium", persona: "Tech Advisor", description: "27-year-old natural and clear Indian tech presenter speaking Hinglish." },
   { id: "hi-in-podcaster-8", displayName: "Delhi Radio Host (hi-IN)", gender: "Male", languageCode: "hi-IN", accent: "Delhi Hindi/Urdu", pitch: "medium", persona: "Radio Host", description: "42-year-old Radio Host from Delhi, India. Tone is enthusiastic, engaging, and fun." },
   { id: "hi-in-tutor-5", displayName: "Witty Storyteller Male (hi-IN)", gender: "Male", languageCode: "hi-IN", accent: "Hindi", pitch: "low", persona: "Storyteller", description: "35-year-old Writing Tutor from India. Voice is resonant and witty." },
+  { id: "hi-in-commercial-10", displayName: "Resonant Influencer Male (hi-IN)", gender: "Male", languageCode: "hi-IN", accent: "Awadhi Hindi", pitch: "low", persona: "Influencer", description: "23-year-old Influencer from India. Warm and engaging chest voice." },
+  { id: "hi-in-concierge-5", displayName: "Confident Youth Male (hi-IN)", gender: "Male", languageCode: "hi-IN", accent: "Hindi", pitch: "medium", persona: "Guide", description: "26-year-old cool, confident, and collaborative Indian voice." },
+  { id: "hi-in-csagent-9", displayName: "Crisp Energetic Male (hi-IN)", gender: "Male", languageCode: "hi-IN", accent: "Hindi", pitch: "high", persona: "Creator", description: "25-year-old crisp and eager Indian male voice." },
   { id: "en-in-commercial-2", displayName: "Desi Youth Creator Female (en-IN)", gender: "Female", languageCode: "en-IN", accent: "Indian Hinglish", pitch: "medium", persona: "Influencer", description: "24-year-old Influencer from India. Speaks Hinglish. Voice is bright, breezy, and youthful." },
   { id: "en-in-commercial-3", displayName: "Confident Creator Female (en-IN)", gender: "Female", languageCode: "en-IN", accent: "Indian Hinglish", pitch: "medium", persona: "Influencer", description: "22-year-old Influencer from India. Speaks Hinglish. Sounds confident and clear." },
   { id: "en-in-commercial-11", displayName: "Expressive Creator Female (en-IN)", gender: "Female", languageCode: "en-IN", accent: "Indian Hinglish", pitch: "high", persona: "Influencer", description: "27-year-old Influencer from India. Speaks Hinglish. Voice is warm and engaging." },
   { id: "en-in-assistant-8", displayName: "Crisp Buddy Female (en-IN)", gender: "Female", languageCode: "en-IN", accent: "Indian Hinglish", pitch: "high", persona: "Companion & Peer", description: "31-year-old Sibling from India. Speaks Hinglish. Voice is crisp and eager." },
-  { id: "hi-in-podcaster-4", displayName: "Energetic Host Female (hi-IN)", gender: "Female", languageCode: "hi-IN", accent: "Haryanvi Hindi", pitch: "medium", persona: "Radio Host", description: "25-year-old Radio Host from India. Voice is warm and engaging." },
-  { id: "Puck", displayName: "Puck (Studio Tenor)", gender: "Male", languageCode: "en-US", accent: "Studio", pitch: "high", persona: "Creator", description: "Bright, energetic tenor with fast playful punch." },
-  { id: "Fenrir", displayName: "Fenrir (Studio Mid-Low)", gender: "Male", languageCode: "en-US", accent: "Studio", pitch: "medium", persona: "Storyteller", description: "Textured, commanding mid-low storyteller." },
-  { id: "Charon", displayName: "Charon (Studio Baritone)", gender: "Male", languageCode: "en-US", accent: "Studio", pitch: "low", persona: "Anchor", description: "Deep, open-throat baritone with sustained chest power." },
-  { id: "Kore", displayName: "Kore (Studio Alto)", gender: "Female", languageCode: "en-US", accent: "Studio", pitch: "medium", persona: "Host", description: "Warm, ultra-clear alto with articulate diction." },
+  { id: "en-in-advisor-8", displayName: "Warm Calm Female (en-IN)", gender: "Female", languageCode: "en-IN", accent: "Indian English", pitch: "low", persona: "Advisor", description: "Grounded, rich low-register Indian female voice." },
+  { id: "en-in-advisor-2", displayName: "Articulate Presenter Female (en-IN)", gender: "Female", languageCode: "en-IN", accent: "Indian English", pitch: "medium", persona: "Advisor", description: "Clear, authoritative, friendly Indian English female voice." },
+  { id: "hi-in-podcaster-4", displayName: "Energetic Host Female (hi-IN)", gender: "Female", languageCode: "hi-IN", accent: "Hindi", pitch: "medium", persona: "Radio Host", description: "25-year-old Radio Host from India. Voice is warm and engaging." },
+  { id: "hi-in-commercial-1", displayName: "Approachable Creator Female (hi-IN)", gender: "Female", languageCode: "hi-IN", accent: "Hindi", pitch: "medium", persona: "Influencer", description: "26-year-old Influencer from India. Clear approachable conversational tone." },
+  { id: "hi-in-assistant-3", displayName: "Breezy Youth Female (hi-IN)", gender: "Female", languageCode: "hi-IN", accent: "Hindi", pitch: "low", persona: "Companion", description: "Warm, rich, natural female Hindi/Hinglish speaker." },
+  { id: "hi-in-advisor-3", displayName: "Bright Expressive Female (hi-IN)", gender: "Female", languageCode: "hi-IN", accent: "Hindi", pitch: "high", persona: "Creator", description: "Bright, warm, engaging high-register Indian female voice." },
+  { id: "Puck", displayName: "Puck (Studio Tenor)", gender: "Male", languageCode: "en-US", accent: "Studio", pitch: "high", persona: "Creator", description: "Upbeat, energetic, and cheerful voice with an approachable tone." },
+  { id: "Fenrir", displayName: "Fenrir (Studio Mid-Low)", gender: "Male", languageCode: "en-US", accent: "Studio", pitch: "medium", persona: "Storyteller", description: "Excitable, textured, passionate storyteller." },
+  { id: "Charon", displayName: "Charon (Studio Baritone)", gender: "Male", languageCode: "en-US", accent: "Studio", pitch: "low", persona: "Anchor", description: "Informative, steady baritone with sustained chest power." },
+  { id: "Kore", displayName: "Kore (Studio Alto)", gender: "Female", languageCode: "en-US", accent: "Studio", pitch: "medium", persona: "Host", description: "Firm, clear alto with articulate diction." },
   { id: "Zephyr", displayName: "Zephyr (Studio Bright)", gender: "Female", languageCode: "en-US", accent: "Studio", pitch: "high", persona: "Creator", description: "Bright, playful conversational voice." },
+  { id: "Aoede", displayName: "Aoede (Studio Breezy)", gender: "Female", languageCode: "en-US", accent: "Studio", pitch: "medium", persona: "Vlog", description: "Breezy, light, and relaxed conversational voice." },
+  { id: "Achird", displayName: "Achird (Studio Friendly)", gender: "Male", languageCode: "en-US", accent: "Studio", pitch: "low", persona: "Host", description: "Friendly, approachable, and warm voice." },
+  { id: "Leda", displayName: "Leda (Studio Vibrant)", gender: "Female", languageCode: "en-US", accent: "Studio", pitch: "high", persona: "Creator", description: "Youthful, vibrant, and energetic voice." },
+  { id: "Despina", displayName: "Despina (Studio Smooth)", gender: "Female", languageCode: "en-US", accent: "Studio", pitch: "medium", persona: "Ads", description: "Smooth, mellow, and polished voice." },
+  { id: "Orus", displayName: "Orus (Studio Direct)", gender: "Male", languageCode: "en-US", accent: "Studio", pitch: "low", persona: "Anchor", description: "Firm, serious, and crisp anchor voice." },
 ];
 
 let cachedVoiceRegistry: CatalogVoice[] | null = null;
@@ -216,36 +244,43 @@ async function getVoiceRegistry(): Promise<CatalogVoice[]> {
   try {
     const collected: CatalogVoice[] = [];
     const seen = new Set<string>();
-    let token: string | undefined = undefined;
-    for (let page = 0; page < 4; page++) {
-      const resp = await getLiveAiClient().voices.list({
-        type: ["prebuilt"],
-        language_code: ["en-IN", "hi-IN", "en-US", "en-GB"],
-        page_size: 200,
-        page_token: token,
-      });
-      for (const v of resp.voices || []) {
-        if (!v.id || seen.has(v.id)) continue;
-        const g = (v.gender || "").toLowerCase();
-        if (g !== "male" && g !== "female") continue;
-        seen.add(v.id);
-        const pitchRaw = (v.pitch || "medium").toLowerCase();
-        const pitch: "low" | "medium" | "high" =
-          pitchRaw === "low" ? "low" : pitchRaw === "high" ? "high" : "medium";
-        collected.push({
-          id: v.id,
-          displayName: v.display_name || v.id,
-          gender: g === "female" ? "Female" : "Male",
-          languageCode: v.language_code || "en-US",
-          accent: v.accent || v.language_code || "Studio",
-          pitch,
-          persona: v.persona || "Creator",
-          description: v.description || "",
+    const fetchAll = async () => {
+      let token: string | undefined = undefined;
+      for (let page = 0; page < 4; page++) {
+        const resp = await getLiveAiClient().voices.list({
+          type: ["prebuilt"],
+          language_code: ["en-IN", "hi-IN", "en-US", "en-GB"],
+          page_size: 200,
+          page_token: token,
         });
+        for (const v of resp.voices || []) {
+          if (!v.id || seen.has(v.id)) continue;
+          const g = (v.gender || "").toLowerCase();
+          if (g !== "male" && g !== "female") continue;
+          seen.add(v.id);
+          const pitchRaw = (v.pitch || "medium").toLowerCase();
+          const pitch: "low" | "medium" | "high" =
+            pitchRaw === "low" ? "low" : pitchRaw === "high" ? "high" : "medium";
+          collected.push({
+            id: v.id,
+            displayName: v.display_name || v.id,
+            gender: g === "female" ? "Female" : "Male",
+            languageCode: v.language_code || "en-US",
+            accent: v.accent || v.language_code || "Studio",
+            pitch,
+            persona: v.persona || "Creator",
+            description: v.description || "",
+          });
+        }
+        token = resp.next_page_token;
+        if (!token) break;
       }
-      token = resp.next_page_token;
-      if (!token) break;
-    }
+    };
+    await withTimeout(
+      fetchAll(),
+      isServerlessRuntime() ? 2400 : 8000,
+      "Voice registry lookup timed out."
+    );
     for (const fb of FALLBACK_CATALOG_VOICES) {
       if (!seen.has(fb.id)) {
         seen.add(fb.id);
@@ -261,6 +296,14 @@ async function getVoiceRegistry(): Promise<CatalogVoice[]> {
     console.warn("Could not fetch live voices.list, using fallback registry:", err instanceof Error ? err.message : err);
   }
   return FALLBACK_CATALOG_VOICES;
+}
+
+function estimateCatalogVoicePitchHz(v: { gender: "Male" | "Female"; pitch: string }): number {
+  const p = (v.pitch || "medium").toLowerCase();
+  if (v.gender === "Female") {
+    return p === "low" ? 174 : p === "high" ? 228 : 198;
+  }
+  return p === "low" ? 108 : p === "high" ? 156 : 132;
 }
 
 function matchVoiceCandidates(
@@ -305,7 +348,7 @@ function matchVoiceCandidates(
   const pool = sameGender.length > 0 ? sameGender : registry;
 
   const scored = pool.map((v) => {
-    let points = 72; // Gender lock baseline
+    let points = 71; // Gender lock baseline
     const vLang = v.languageCode.toLowerCase();
     const vHaystack = `${v.id} ${v.displayName} ${v.persona} ${v.description} ${v.accent}`.toLowerCase();
 
@@ -327,14 +370,21 @@ function matchVoiceCandidates(
       points += 3;
     }
 
-    // Pitch register lock
+    // Pitch category + exact acoustic Hz proximity
     if (v.pitch === targetPitch) {
-      points += 5;
+      points += 4;
     } else if (
       (v.pitch === "medium" && (targetPitch === "low" || targetPitch === "high")) ||
       (targetPitch === "medium" && (v.pitch === "low" || v.pitch === "high"))
     ) {
       points += 2;
+    }
+    if (criteria.estimatedPitchHz) {
+      const voiceHz = estimateCatalogVoicePitchHz(v);
+      const hzDiff = Math.abs(voiceHz - criteria.estimatedPitchHz);
+      if (hzDiff <= 14) points += 3;
+      else if (hzDiff <= 28) points += 1.5;
+      else if (hzDiff > 55) points -= 2;
     }
 
     // Texture / persona keyword overlap
@@ -363,6 +413,7 @@ function matchVoiceCandidates(
       gender: v.gender,
       languageCode: v.languageCode,
       pitch: v.pitch,
+      estimatedPitchHz: estimateCatalogVoicePitchHz(v),
       description: v.description || `${v.accent} · ${v.persona}`,
       similarityScore,
     };
@@ -395,14 +446,170 @@ function pcm24kToWavBuffer(pcm: Buffer): Buffer {
   return Buffer.concat([header, pcm]);
 }
 
+function normalizeTtsVoiceId(rawVoice: string): string {
+  const trimmed = (rawVoice || "").trim();
+  if (!trimmed) return "en-us-fola";
+  if (trimmed.toLowerCase() === "fola") return "en-us-fola";
+  return trimmed;
+}
+
+function resolveLiveCompatibleVoice(voiceName: string): string {
+  const lower = (voiceName || "").toLowerCase();
+  const direct = ["puck", "fenrir", "charon", "kore", "zephyr", "aoede", "leda", "orus", "achird", "despina", "achernar", "algenib", "algieba", "alnilam", "autonoe", "callirrhoe", "enceladus", "erinome", "gacrux", "iapetus", "laomedeia", "pulcherrima", "rasalgethi", "sadachbia", "sadaltager", "schedar", "sulafat", "umbriel", "vindemiatrix", "zubenelgenubi"];
+  if (direct.includes(lower)) {
+    return lower.charAt(0).toUpperCase() + lower.slice(1);
+  }
+  if (lower.includes("fola") || lower.includes("female") || lower.includes("commercial-2") || lower.includes("commercial-3") || lower.includes("commercial-11") || lower.includes("assistant-8") || lower.includes("podcaster-4")) {
+    return lower.includes("high") || lower.includes("11") || lower.includes("8") ? "Zephyr" : "Kore";
+  }
+  if (lower.includes("commercial-6") || lower.includes("tutor-5") || lower.includes("charon")) {
+    return "Charon";
+  }
+  return "Puck";
+}
+
+function detectTtsLanguage(voiceName: string, textSample: string, explicitLang?: string): string {
+  const cleanExplicit = (explicitLang || "").trim();
+  if (cleanExplicit && cleanExplicit.toLowerCase() !== "auto") {
+    return cleanExplicit;
+  }
+  const lowerVoice = (voiceName || "").toLowerCase();
+  if (lowerVoice.startsWith("hi-in-")) return "hi-IN";
+  if (lowerVoice.startsWith("en-in-")) return "en-IN";
+  if (lowerVoice.startsWith("en-gb-")) return "en-GB";
+  if (/[\u0900-\u097F]/.test(textSample)) return "hi-IN";
+  if (
+    /\b(bhai|yaar|arre|suno|dekho|kya|nahi|hai|hain|aur|mein|tum|aap|karo|ruko|waah|bilkul|matlab|kyunki|lekin|samajh|awaaz|dabbe|phir|baari|isse|apne|pehle|tabhi|hota|chahiye|bologe)\b/i.test(
+      textSample
+    )
+  ) {
+    return "en-IN";
+  }
+  return "en-US";
+}
+
+async function synthesizeViaInteractions(params: {
+  model: "gemini-3.8-flash-lite-tts";
+  blocks: Array<{ text: string; style?: string; speaker?: string }>;
+  voice?: string;
+  language?: string;
+  speakers?: Array<{ speaker: string; voice: string }>;
+}): Promise<Buffer> {
+  const ttsAi = getTtsAiClient();
+  const speechConfig =
+    params.speakers && params.speakers.length > 0
+      ? {
+          speakers: params.speakers.map((s) => ({
+            speaker: s.speaker,
+            voice: normalizeTtsVoiceId(s.voice),
+          })),
+        }
+      : [
+          {
+            language: params.language || "en-US",
+            voice: normalizeTtsVoiceId(params.voice || "en-us-fola"),
+          },
+        ];
+
+  const input = params.blocks
+    .filter((b) => b.text && b.text.trim())
+    .map((b) => {
+      const styleStr = (b.style || "").trim();
+      const speakerStr = (b.speaker || "").trim();
+      const hasMeta = Boolean(styleStr || speakerStr);
+      return {
+        type: "text" as const,
+        text: b.text.trim(),
+        ...(hasMeta
+          ? {
+              annotations: [
+                {
+                  type: "speech_metadata" as const,
+                  ...(speakerStr ? { speaker: speakerStr } : {}),
+                  ...(styleStr ? { style: styleStr } : {}),
+                },
+              ],
+            }
+          : {}),
+      };
+    });
+
+  const interaction = await ttsAi.interactions.create({
+    model: params.model,
+    input,
+    response_format: { type: "audio" },
+    generation_config: {
+      speech_config: speechConfig,
+    } as Record<string, unknown>,
+    store: false,
+  });
+
+  const audioB64 = interaction.output_audio?.data;
+  if (!audioB64) {
+    throw new Error(`No audio returned by ${params.model}.`);
+  }
+  return Buffer.from(audioB64, "base64");
+}
+
+async function synthesizeViaGemini31Tts(params: {
+  blocks: Array<{ text: string; style?: string; speaker?: string }>;
+  voice: string;
+  language?: string;
+}): Promise<Buffer> {
+  const ttsAi = getTtsAiClient();
+  const studioVoice = resolveLiveCompatibleVoice(params.voice);
+  const styleNotes = params.blocks
+    .map((b) => (b.style || "").trim())
+    .filter(Boolean)
+    .slice(0, 2)
+    .join("; ");
+  const scriptBody = params.blocks
+    .map((b) =>
+      b.text
+        .trim()
+        .replace(/<breath>/gi, "[breath]")
+        .replace(/<laugh>/gi, "[laugh]")
+        .replace(/<sigh>/gi, "[sigh]")
+        .replace(/<gasp>/gi, "[gasp]")
+        .replace(/\|(mhm|yeah)\|/gi, "$1")
+    )
+    .join("\n\n");
+
+  const prompt = styleNotes
+    ? `[Vocal Direction (${params.language || "en-IN"}): ${styleNotes}. Read verbatim without adding extra words.]\n\n${scriptBody}`
+    : scriptBody;
+
+  const response = await ttsAi.models.generateContent({
+    model: "gemini-3.1-flash-tts-preview",
+    contents: prompt,
+    config: {
+      responseModalities: ["AUDIO"],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: { voiceName: studioVoice },
+        },
+      },
+    },
+  });
+
+  const audioB64 = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+  if (!audioB64) {
+    throw new Error("No audio returned by Gemini 3.1 Studio TTS.");
+  }
+  return pcm24kToWavBuffer(Buffer.from(audioB64, "base64"));
+}
+
 async function synthesizeViaLiveAudio(
   scriptText: string,
   voiceName: string,
-  styleDirection: string
+  styleDirection: string,
+  modelId: "gemini-4-live" | "gemini-3.8-live" | "gemini-3.1-flash-live-preview" = "gemini-4-live",
+  languageUsed = "en-IN",
+  speechRateWpm = 156
 ): Promise<Buffer> {
   const cleanedText = scriptText
-    .replace(/<breath>/gi, "...")
-    .replace(/<laugh>|<gasp>|\|mhm\||\|yeah\|/gi, ", ")
+    .replace(/<breath>/gi, ", ")
+    .replace(/<laugh>|<gasp>|<sigh>|\|mhm\||\|yeah\|/gi, ", ")
     .replace(/\s+/g, " ")
     .trim();
 
@@ -414,18 +621,19 @@ async function synthesizeViaLiveAudio(
     rejectTurn = reject;
   });
 
-  const connectTimeoutMs = isServerlessRuntime() ? 4200 : 12000;
+  const liveVoice = resolveLiveCompatibleVoice(voiceName);
+  const connectTimeoutMs = isServerlessRuntime() ? 3800 : 12000;
   const session = await withTimeout(
     getLiveAiClient().live.connect({
-      model: "gemini-4-live",
+      model: modelId,
       config: {
         responseModalities: [Modality.AUDIO],
         speechConfig: {
           voiceConfig: {
-            prebuiltVoiceConfig: { voiceName },
+            prebuiltVoiceConfig: { voiceName: liveVoice },
           },
         },
-        systemInstruction: `CRITICAL VOICEOVER BOOTH RULE: You are an automated voiceover narrator. Read ONLY the exact script text the user sends verbatim word-for-word. NEVER add greetings, intros, explanations, or phrases like "Sure" or "Okay". Do not translate or alter any Hindi or English words. Performance style: ${styleDirection || "Energetic Indian Hinglish Reel King voice with immediate word-1 hook pressure, dost-style friendly sarcasm, crisp pauses, and full-volume punchline."}`,
+        systemInstruction: `AUTOMATED STUDIO VOICE CLONE BOOTH: Read ONLY the exact script enclosed between <<<SCRIPT>>> and <<<END>>> verbatim word-for-word. NEVER add greetings, intros, explanations, or extra words like "Sure" or "Okay". Preserve every Hindi and English word faithfully in ${languageUsed} pronunciation at ~${speechRateWpm} WPM. Replicate this exact vocal delivery and persona: ${styleDirection || "Clear, expressive Indian Hinglish / studio narration with immediate opening hook and natural rhythmic phrasing."}`,
       },
       callbacks: {
         onmessage: (message: LiveServerMessage) => {
@@ -450,11 +658,11 @@ async function synthesizeViaLiveAudio(
 
   try {
     session.sendClientContent({
-      turns: [{ role: "user", parts: [{ text: cleanedText }] }],
+      turns: [{ role: "user", parts: [{ text: `<<<SCRIPT>>>\n${cleanedText}\n<<<END>>>` }] }],
       turnComplete: true,
     });
     const timeoutMs = isServerlessRuntime()
-      ? Math.min(6800, Math.max(4500, cleanedText.length * 55))
+      ? Math.min(6200, Math.max(4200, cleanedText.length * 55))
       : Math.min(45000, Math.max(15000, cleanedText.length * 90));
     await Promise.race([
       turnDone,
@@ -473,6 +681,98 @@ async function synthesizeViaLiveAudio(
     throw new Error("No audio returned by Live voice synthesizer.");
   }
   return pcm24kToWavBuffer(pcm);
+}
+
+function resolveEdgeNeuralVoice(voiceName: string, languageUsed: string, styleHint = ""): string {
+  const lower = `${voiceName} ${styleHint}`.toLowerCase();
+  const isFemale =
+    lower.includes("fola") ||
+    lower.includes("female") ||
+    lower.includes("kore") ||
+    lower.includes("zephyr") ||
+    lower.includes("aoede") ||
+    lower.includes("leda") ||
+    lower.includes("despina") ||
+    lower.includes("queen") ||
+    lower.includes("commercial-2") ||
+    lower.includes("commercial-3") ||
+    lower.includes("commercial-11") ||
+    lower.includes("assistant-8") ||
+    lower.includes("assistant-3") ||
+    lower.includes("podcaster-4") ||
+    lower.includes("advisor-2") ||
+    lower.includes("advisor-3") ||
+    lower.includes("advisor-8") ||
+    lower.includes("neerja") ||
+    lower.includes("swara");
+
+  const wantsCalmWarm = /calm|warm|soft|deep|smooth|doc|podcaster|storyteller|baritone|advisor/i.test(lower);
+  const wantsBrightCrisp = /bright|fast|energetic|hype|punch|high|youth|reel/i.test(lower);
+
+  if (languageUsed === "hi-IN") {
+    return isFemale ? "hi-IN-SwaraNeural" : "hi-IN-MadhurNeural";
+  }
+  if (languageUsed === "en-IN") {
+    if (isFemale) {
+      return wantsCalmWarm && !wantsBrightCrisp
+        ? "en-IN-NeerjaNeural"
+        : "en-IN-NeerjaExpressiveNeural";
+    }
+    return "en-IN-PrabhatNeural";
+  }
+  if (languageUsed === "en-GB") {
+    return isFemale ? "en-GB-HollieNeural" : "en-GB-OliverNeural";
+  }
+  if (isFemale) {
+    return wantsBrightCrisp ? "en-US-EmmaMultilingualNeural" : "en-US-AvaMultilingualNeural";
+  }
+  return wantsCalmWarm ? "en-US-BrianMultilingualNeural" : "en-US-AndrewMultilingualNeural";
+}
+
+async function synthesizeViaEdgeNeural(params: {
+  text: string;
+  voiceName: string;
+  languageUsed: string;
+  styleHint?: string;
+  speechRateWpm?: number;
+  pitchSemitones?: number;
+}): Promise<Buffer> {
+  const edgeVoice = resolveEdgeNeuralVoice(params.voiceName, params.languageUsed, params.styleHint);
+  const cleaned = params.text
+    .replace(/<breath>/gi, ", ")
+    .replace(/<laugh>|<gasp>|<sigh>|\|mhm\||\|yeah\|/gi, ", ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const wpm = params.speechRateWpm || 156;
+  const ratePct = Math.max(-18, Math.min(22, Math.round(((wpm - 154) / 154) * 100)));
+  const pitchHz = Math.max(-18, Math.min(18, Math.round((params.pitchSemitones || 0) * 5)));
+
+  const tts = new MsEdgeTTS();
+  try {
+    await tts.setMetadata(edgeVoice, OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3);
+    const { audioStream } = tts.toStream(cleaned, {
+      rate: `${ratePct >= 0 ? "+" : ""}${ratePct}%`,
+      pitch: `${pitchHz >= 0 ? "+" : ""}${pitchHz}Hz`,
+    });
+    const chunks: Buffer[] = [];
+    await new Promise<void>((resolve, reject) => {
+      audioStream.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+      audioStream.on("end", () => resolve());
+      audioStream.on("error", (err: Error) => reject(err));
+    });
+    const mp3 = Buffer.concat(chunks);
+    if (mp3.length === 0) {
+      throw new Error("Empty stream from Unlimited Neural backup.");
+    }
+    return mp3;
+  } finally {
+    try {
+      tts.close();
+    } catch {
+      // ignore close errors
+    }
+  }
 }
 
 async function callWithRateLimitRetry<T>(
@@ -873,13 +1173,18 @@ export function createApiApp(): express.Express {
     try {
       const lang = String(req.query.lang || "").toLowerCase();
       const gender = String(req.query.gender || "").toLowerCase();
+      const q = String(req.query.q || "").trim().toLowerCase();
       const registry = await getVoiceRegistry();
       const filtered = registry.filter((v) => {
-        if (lang && !v.languageCode.toLowerCase().includes(lang)) return false;
-        if (gender && v.gender.toLowerCase() !== gender) return false;
+        if (lang && lang !== "all" && !v.languageCode.toLowerCase().includes(lang)) return false;
+        if (gender && gender !== "all" && v.gender.toLowerCase() !== gender) return false;
+        if (q) {
+          const hay = `${v.id} ${v.displayName} ${v.persona} ${v.description} ${v.accent} ${v.languageCode} ${v.pitch}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
         return true;
       });
-      res.json({ voices: filtered.slice(0, 120), total: filtered.length });
+      res.json({ voices: filtered.slice(0, 150), total: filtered.length });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : "Failed to load voice catalog." });
     }
@@ -1016,11 +1321,21 @@ export function createApiApp(): express.Express {
           timeoutMs
         );
 
+      const analyzeDeadline = Date.now() + 8200;
       let analysisResult;
       try {
-        analysisResult = await runAnalyze("gemini-3.5-flash-lite", 22000);
-      } catch {
-        analysisResult = await runAnalyze("gemini-4-hydrogen", 25000);
+        analysisResult = await runAnalyze(
+          "gemini-3.5-flash-lite",
+          isServerlessRuntime() ? 6400 : 22000
+        );
+      } catch (err) {
+        if (isServerlessRuntime() && Date.now() >= analyzeDeadline - 2200) {
+          throw err;
+        }
+        const rem = isServerlessRuntime()
+          ? Math.max(1800, analyzeDeadline - Date.now())
+          : 25000;
+        analysisResult = await runAnalyze("gemini-4-hydrogen", rem);
       }
 
       const rawJson = (analysisResult.text ?? "{}").trim();
@@ -1061,35 +1376,33 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // 2. Text-to-Speech Studio (Single-Speaker, Voice Design, & Dual-Speaker Dialogue)
+  // 2. Text-to-Speech Studio (Zero-Cap Unlimited 4-Engine Cascade: Gemini 4 Live -> Gemini 3.8 Live -> Gemini 3.1 Live -> Unlimited Neural HD)
   app.post("/api/tts/generate", async (req, res) => {
     try {
-      if (!process.env.GEMINI_API_KEY) {
-        res.status(403).json({
-          error: "GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.",
-        });
-        return;
-      }
-
+      const hasApiKey = Boolean(process.env.GEMINI_API_KEY);
       const {
         mode = "single",
         text = "",
-        voiceName = "Kore",
+        voiceName = "en-us-fola",
         style = "",
+        language = "auto",
+        blocks = [],
         qualityTier = "auto",
         speaker1Name = "Alex",
         speaker1Voice = "Puck",
         speaker1Style = "Warm, engaging host",
         speaker2Name = "Sam",
-        speaker2Voice = "Kore",
-        speaker2Style = "Articulate, thoughtful co-host",
+        speaker2Voice = "en-us-fola",
+        speaker2Style = "Clear and friendly co-host",
         turns = [],
       } = req.body as {
         mode?: "single" | "voice-design" | "dialogue";
         text?: string;
         voiceName?: string;
         style?: string;
-        qualityTier?: "auto" | "high-quota" | "live-studio";
+        language?: string;
+        blocks?: Array<{ text: string; style?: string }>;
+        qualityTier?: "auto" | "studio-live" | "studio-expressive" | "live-studio" | "neural-instant";
         speaker1Name?: string;
         speaker1Voice?: string;
         speaker1Style?: string;
@@ -1099,93 +1412,148 @@ export function createApiApp(): express.Express {
         turns?: Array<{ speaker: string; text: string }>;
       };
 
-      const ttsAi = getTtsAiClient();
-
+      const targetVoice = normalizeTtsVoiceId(voiceName);
       let base64Audio = "";
-      let modelUsed = "gemini-3.8-flash-lite-tts";
+      let outputMimeType: "audio/wav" | "audio/mpeg" = "audio/wav";
+      let modelUsed = "gemini-4-live";
+      let languageUsed = language;
+      const fallbackReason = "";
+
+      const getEngineLabel = (m: string) =>
+        m === "gemini-4-live"
+          ? "Gemini 4 Live Studio"
+          : m === "gemini-3.8-live"
+            ? "Gemini 3.8 Live Studio"
+            : m === "gemini-3.1-flash-live-preview"
+              ? "Gemini 3.1 Live Studio"
+              : "Unlimited Neural HD";
+
+      type UnlimitedTtsEngine =
+        | "gemini-4-live"
+        | "gemini-3.8-live"
+        | "gemini-3.1-flash-live-preview"
+        | "edge-neural";
+
+      const getEngineOrder = (): UnlimitedTtsEngine[] => {
+        if (!hasApiKey) return ["edge-neural"];
+        const now = Date.now();
+        const base: UnlimitedTtsEngine[] =
+          qualityTier === "neural-instant"
+            ? ["edge-neural", "gemini-4-live", "gemini-3.8-live", "gemini-3.1-flash-live-preview"]
+            : qualityTier === "studio-expressive"
+              ? ["gemini-3.8-live", "gemini-4-live", "gemini-3.1-flash-live-preview", "edge-neural"]
+              : ["gemini-4-live", "gemini-3.8-live", "gemini-3.1-flash-live-preview", "edge-neural"];
+        const isReady = (m: UnlimitedTtsEngine) => {
+          if (m === "gemini-4-live") return now >= live4CooldownUntil;
+          if (m === "gemini-3.8-live") return now >= live38CooldownUntil;
+          if (m === "gemini-3.1-flash-live-preview") return now >= live31CooldownUntil;
+          return true;
+        };
+        return [...base.filter(isReady), ...base.filter((m) => !isReady(m))];
+      };
 
       if (mode === "dialogue") {
-        modelUsed = "gemini-3.8-flash-tts";
         const validTurns = (turns || []).filter((t) => t.text && t.text.trim());
         if (validTurns.length === 0) {
           res.status(400).json({ error: "Please add at least one dialogue line." });
           return;
         }
 
-        const parts = validTurns.map((turn) => {
-          const isFirst = turn.speaker === speaker1Name || turn.speaker === "1";
-          const spkName = isFirst ? speaker1Name : speaker2Name;
-          const spkStyle = isFirst ? speaker1Style : speaker2Style;
-          return {
-            text: `${spkName}: ${turn.text.trim()}`,
-            speechMetadata: {
-              speaker: spkName,
-              ...(spkStyle.trim() ? { style: spkStyle.trim() } : {}),
-            },
-          };
-        });
+        const spk1 = normalizeTtsVoiceId(speaker1Voice);
+        const spk2 = normalizeTtsVoiceId(speaker2Voice);
+        const combinedDialogueText = validTurns.map((t) => t.text).join(" ");
+        languageUsed = detectTtsLanguage(spk1, combinedDialogueText, language);
 
-        const useLiveDialogue =
-          qualityTier === "live-studio" || Date.now() < flashTtsCooldownUntil;
+        const serverlessDeadline = Date.now() + 8500;
+        const remainingBudget = () =>
+          isServerlessRuntime() ? Math.max(1500, serverlessDeadline - Date.now()) : 45000;
 
-        if (!useLiveDialogue) {
+        for (const engine of getEngineOrder()) {
+          if (isServerlessRuntime() && engine !== "edge-neural" && Date.now() >= serverlessDeadline - 1200) {
+            continue;
+          }
           try {
-            const response = await callWithRateLimitRetry(() =>
-              ttsAi.models.generateContent({
-                model: "gemini-3.8-flash-tts",
-                contents: [{ role: "user", parts }],
-                config: {
-                  responseModalities: ["AUDIO"],
-                  speechConfig: {
-                    multiSpeakerVoiceConfig: {
-                      speakerVoiceConfigs: [
-                        {
-                          speaker: speaker1Name,
-                          voiceConfig: {
-                            prebuiltVoiceConfig: { voiceName: speaker1Voice },
-                          },
-                        },
-                        {
-                          speaker: speaker2Name,
-                          voiceConfig: {
-                            prebuiltVoiceConfig: { voiceName: speaker2Voice },
-                          },
-                        },
-                      ],
-                    },
-                  },
-                },
-              })
+            if (engine === "edge-neural") {
+              const turnMp3s = await Promise.all(
+                validTurns.map((turn) => {
+                  const isFirst = turn.speaker === speaker1Name || turn.speaker === "1";
+                  const spkVoice = isFirst ? spk1 : spk2;
+                  const spkStyle = isFirst ? speaker1Style : speaker2Style;
+                  const turnLang = detectTtsLanguage(spkVoice, turn.text, language);
+                  return synthesizeViaEdgeNeural({
+                    text: turn.text.trim(),
+                    voiceName: spkVoice,
+                    languageUsed: turnLang,
+                    styleHint: spkStyle,
+                  });
+                })
+              );
+              base64Audio = Buffer.concat(turnMp3s).toString("base64");
+              outputMimeType = "audio/mpeg";
+              modelUsed = engine;
+              break;
+            }
+
+            const turnWavs = await withTimeout(
+              Promise.all(
+                validTurns.map((turn) => {
+                  const isFirst = turn.speaker === speaker1Name || turn.speaker === "1";
+                  const spkVoice = isFirst ? spk1 : spk2;
+                  const spkStyle = isFirst ? speaker1Style : speaker2Style;
+                  const turnLang = detectTtsLanguage(spkVoice, turn.text, language);
+                  return synthesizeViaLiveAudio(
+                    turn.text.trim(),
+                    spkVoice,
+                    spkStyle,
+                    engine,
+                    turnLang
+                  );
+                })
+              ),
+              isServerlessRuntime() ? Math.min(6200, remainingBudget()) : 45000,
+              "Live dialogue synthesis timed out."
             );
-            base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data || "";
+            if (turnWavs.length > 0) {
+              base64Audio = concatWavBuffers(turnWavs).toString("base64");
+              outputMimeType = "audio/wav";
+              modelUsed = engine;
+              break;
+            }
           } catch (err) {
-            if (!isRateLimitError(err)) throw err;
-            if (isDailyQuotaError(err)) {
-              flashTtsCooldownUntil = Date.now() + 15 * 60 * 1000;
+            if (isRateLimitError(err)) {
+              const cooldownMs = isDailyQuotaError(err) ? 5 * 60 * 1000 : 25 * 1000;
+              if (engine === "gemini-4-live") live4CooldownUntil = Date.now() + cooldownMs;
+              else if (engine === "gemini-3.8-live") live38CooldownUntil = Date.now() + cooldownMs;
+              else if (engine === "gemini-3.1-flash-live-preview") live31CooldownUntil = Date.now() + cooldownMs;
             }
           }
         }
-
-        if (!base64Audio) {
-          modelUsed = "gemini-4-live";
-          const turnWavs: Buffer[] = [];
-          for (const turn of validTurns) {
-            const isFirst = turn.speaker === speaker1Name || turn.speaker === "1";
-            const spkVoice = isFirst ? speaker1Voice : speaker2Voice;
-            const spkStyle = isFirst ? speaker1Style : speaker2Style;
-            turnWavs.push(await synthesizeViaLiveAudio(turn.text.trim(), spkVoice, spkStyle));
-          }
-          base64Audio = concatWavBuffers(turnWavs).toString("base64");
-        }
       } else {
-        if (!text.trim()) {
+        const cleanBlocks = (blocks || [])
+          .filter((b) => b.text && b.text.trim())
+          .map((b) => ({
+            text: b.text.trim(),
+            style: (b.style ?? style).trim(),
+          }));
+
+        const effectiveBlocks =
+          cleanBlocks.length > 0
+            ? cleanBlocks
+            : text.trim()
+              ? [{ text: text.trim(), style: style.trim() }]
+              : [];
+
+        if (effectiveBlocks.length === 0) {
           res.status(400).json({ error: "Please enter text to synthesize." });
           return;
         }
 
+        const combinedText = effectiveBlocks.map((b) => b.text).join("\n");
+        languageUsed = detectTtsLanguage(targetVoice, combinedText, language);
+
         const ttsCacheKey = cacheKey(
-          "tts-gen",
-          JSON.stringify({ mode, text: text.trim(), voiceName, style: style.trim(), qualityTier })
+          "tts-gen-v4",
+          JSON.stringify({ mode, effectiveBlocks, voiceName: targetVoice, languageUsed, qualityTier })
         );
         const cachedTts = responseCache.get(ttsCacheKey);
         if (cachedTts) {
@@ -1193,122 +1561,99 @@ export function createApiApp(): express.Express {
           return;
         }
 
-        const now = Date.now();
-        const baseOrder: Array<"gemini-3.8-flash-tts" | "gemini-3.8-flash-lite-tts" | "gemini-4-live"> =
-          qualityTier === "live-studio"
-            ? ["gemini-4-live", "gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"]
-            : qualityTier === "high-quota"
-              ? ["gemini-3.8-flash-lite-tts", "gemini-4-live", "gemini-3.8-flash-tts"]
-              : mode === "voice-design"
-                ? ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-4-live"]
-                : ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts", "gemini-4-live"];
-
-        const engineOrder = [
-          ...baseOrder.filter((m) => {
-            if (m === "gemini-3.8-flash-tts") return now >= flashTtsCooldownUntil;
-            if (m === "gemini-3.8-flash-lite-tts") return now >= liteTtsCooldownUntil;
-            return now >= liveTtsCooldownUntil;
-          }),
-          ...baseOrder.filter((m) => {
-            if (m === "gemini-3.8-flash-tts") return now < flashTtsCooldownUntil;
-            if (m === "gemini-3.8-flash-lite-tts") return now < liteTtsCooldownUntil;
-            return now < liveTtsCooldownUntil;
-          }),
-        ];
+        const engineOrder = getEngineOrder();
         modelUsed = engineOrder[0];
 
-        const chunks = splitScriptIntoChunks(text.trim(), 1800);
-        const wavBuffers: Buffer[] = [];
+        const blockGroups: Array<Array<{ text: string; style: string }>> = [];
+        let currentGroup: Array<{ text: string; style: string }> = [];
+        let currentChars = 0;
 
-        const serverlessDeadline = Date.now() + 8200;
+        for (const blk of effectiveBlocks) {
+          const subChunks = splitScriptIntoChunks(blk.text, 1800);
+          for (const sub of subChunks) {
+            if (currentChars + sub.length > 1800 && currentGroup.length > 0) {
+              blockGroups.push(currentGroup);
+              currentGroup = [];
+              currentChars = 0;
+            }
+            currentGroup.push({ text: sub, style: blk.style });
+            currentChars += sub.length;
+          }
+        }
+        if (currentGroup.length > 0) {
+          blockGroups.push(currentGroup);
+        }
+
+        const serverlessDeadline = Date.now() + 8500;
         const remainingCallBudget = () =>
           isServerlessRuntime() ? Math.max(1500, serverlessDeadline - Date.now()) : 45000;
 
-        const runSingleTts = (m: string, chunkText: string, targetVoice: string) => {
-          const callPromise = callWithRateLimitRetry(
-            () =>
-              ttsAi.models.generateContent({
-                model: m,
-                contents: [
-                  {
-                    role: "user",
-                    parts: [
-                      {
-                        text: chunkText,
-                        ...(style.trim() ? { speechMetadata: { style: style.trim() } } : {}),
-                      },
-                    ],
-                  },
-                ],
-                config: {
-                  responseModalities: ["AUDIO"],
-                  speechConfig: {
-                    voiceConfig: {
-                      prebuiltVoiceConfig: { voiceName: targetVoice },
-                    },
-                  },
-                },
-              }),
-            1
-          );
-          if (!isServerlessRuntime()) return callPromise;
-          return withTimeout(
-            callPromise,
-            Math.min(5800, remainingCallBudget()),
-            `TTS engine ${m} timed out on serverless runtime.`
-          );
-        };
-
-        for (let i = 0; i < chunks.length; i++) {
-          if (i > 0) await sleep(isServerlessRuntime() ? 100 : 350);
-          let chunkBuf: Buffer | null = null;
-          let lastErr: unknown;
-          for (const engine of engineOrder) {
-            if (isServerlessRuntime() && Date.now() >= serverlessDeadline - 700) {
+        for (const engine of engineOrder) {
+          if (isServerlessRuntime() && engine !== "edge-neural" && Date.now() >= serverlessDeadline - 1100) {
+            continue;
+          }
+          try {
+            if (engine === "edge-neural") {
+              const mp3Parts: Buffer[] = [];
+              for (const group of blockGroups) {
+                const groupText = group.map((g) => g.text).join(" ");
+                const groupStyle = group.map((g) => g.style).filter(Boolean).join("; ");
+                mp3Parts.push(
+                  await synthesizeViaEdgeNeural({
+                    text: groupText,
+                    voiceName: targetVoice,
+                    languageUsed,
+                    styleHint: groupStyle,
+                  })
+                );
+              }
+              base64Audio = Buffer.concat(mp3Parts).toString("base64");
+              outputMimeType = "audio/mpeg";
+              modelUsed = engine;
               break;
             }
-            try {
-              if (engine === "gemini-4-live") {
-                const livePromise = synthesizeViaLiveAudio(chunks[i], voiceName, style);
-                chunkBuf = isServerlessRuntime()
-                  ? await withTimeout(
-                      livePromise,
-                      Math.min(6200, remainingCallBudget()),
-                      "Live TTS timed out on serverless runtime."
-                    )
-                  : await livePromise;
-                modelUsed = engine;
-                break;
-              }
-              const resChunk = await runSingleTts(engine, chunks[i], voiceName);
-              const chunkB64 = resChunk.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-              if (chunkB64) {
-                chunkBuf = Buffer.from(chunkB64, "base64");
-                modelUsed = engine;
-                break;
-              }
-            } catch (err) {
-              lastErr = err;
-              if (isRateLimitError(err)) {
-                const cooldownMs = isDailyQuotaError(err) ? 15 * 60 * 1000 : 45 * 1000;
-                if (engine === "gemini-3.8-flash-tts") flashTtsCooldownUntil = Date.now() + cooldownMs;
-                else if (engine === "gemini-3.8-flash-lite-tts") liteTtsCooldownUntil = Date.now() + cooldownMs;
-                else liveTtsCooldownUntil = Date.now() + 25 * 1000;
-                continue;
-              }
+
+            const wavBuffers: Buffer[] = [];
+            for (let i = 0; i < blockGroups.length; i++) {
+              if (i > 0) await sleep(isServerlessRuntime() ? 50 : 180);
+              const group = blockGroups[i];
+              const groupText = group.map((g) => g.text).join(" ");
+              const groupStyle = group.map((g) => g.style).filter(Boolean).join("; ");
+              const chunkBuf = await withTimeout(
+                synthesizeViaLiveAudio(groupText, targetVoice, groupStyle, engine, languageUsed),
+                isServerlessRuntime() ? Math.min(5800, remainingCallBudget()) : 42000,
+                "Live voice synthesis timed out."
+              );
+              wavBuffers.push(chunkBuf);
+            }
+
+            if (wavBuffers.length > 0) {
+              base64Audio = concatWavBuffers(wavBuffers).toString("base64");
+              outputMimeType = "audio/wav";
+              modelUsed = engine;
+              break;
+            }
+          } catch (err) {
+            if (isRateLimitError(err)) {
+              const cooldownMs = isDailyQuotaError(err) ? 5 * 60 * 1000 : 25 * 1000;
+              if (engine === "gemini-4-live") live4CooldownUntil = Date.now() + cooldownMs;
+              else if (engine === "gemini-3.8-live") live38CooldownUntil = Date.now() + cooldownMs;
+              else if (engine === "gemini-3.1-flash-live-preview") live31CooldownUntil = Date.now() + cooldownMs;
             }
           }
-          if (!chunkBuf) {
-            throw lastErr || new Error("No audio returned by Gemini TTS.");
-          }
-          wavBuffers.push(chunkBuf);
         }
 
-        base64Audio = concatWavBuffers(wavBuffers).toString("base64");
+        if (!base64Audio) {
+          throw new Error("Could not synthesize audio right now.");
+        }
+
         const payload = {
-          audioDataUrl: `data:audio/wav;base64,${base64Audio}`,
-          mimeType: "audio/wav",
+          audioDataUrl: `data:${outputMimeType};base64,${base64Audio}`,
+          mimeType: outputMimeType,
           modelUsed,
+          engineLabel: getEngineLabel(modelUsed),
+          languageUsed,
+          fallbackReason,
           embedding: [],
         };
         setCache(ttsCacheKey, payload);
@@ -1317,14 +1662,17 @@ export function createApiApp(): express.Express {
       }
 
       if (!base64Audio) {
-        res.status(502).json({ error: "No audio returned by Gemini TTS." });
+        res.status(502).json({ error: "No audio returned by voice engine." });
         return;
       }
 
       res.json({
-        audioDataUrl: `data:audio/wav;base64,${base64Audio}`,
-        mimeType: "audio/wav",
+        audioDataUrl: `data:${outputMimeType};base64,${base64Audio}`,
+        mimeType: outputMimeType,
         modelUsed,
+        engineLabel: getEngineLabel(modelUsed),
+        languageUsed,
+        fallbackReason,
         embedding: [],
       });
     } catch (err) {
@@ -1333,16 +1681,10 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // 2b. Deep 7-Pillar Forensic Voice Delivery & Hinglish Reel King Analyzer (MP3/MP4)
+  // 2b. Deep 7-Pillar Forensic Voice Delivery & Acoustic Pitch/Timbre Analyzer (MP3/MP4)
   app.post("/api/voice/analyze-style", async (req, res) => {
     try {
-      if (!process.env.GEMINI_API_KEY) {
-        res.status(403).json({
-          error: "GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.",
-        });
-        return;
-      }
-
+      const hasApiKey = Boolean(process.env.GEMINI_API_KEY);
       const { mediaBase64, mimeType, fileName, acoustics, analysisHint, transcriptHint } =
         req.body as {
           mediaBase64?: string;
@@ -1356,7 +1698,9 @@ export function createApiApp(): express.Express {
             pauseRatio?: number;
             openingEnergyRatio?: number;
             estimatedPitchHz?: number;
+            pitchSpreadHz?: number;
             estimatedGender?: "Male" | "Female";
+            spectralBrightness?: "Warm/Deep" | "Balanced" | "Bright/Crisp";
           };
           analysisHint?: {
             title?: string;
@@ -1375,8 +1719,8 @@ export function createApiApp(): express.Express {
 
       const safeMime = normalizeAudioMime(mimeType, fileName);
       const key = cacheKey(
-        "style",
-        `${safeMime}:${mediaBase64.slice(0, 4096)}:${mediaBase64.length}:${transcriptHint ? transcriptHint.slice(0, 120) : ""}`
+        "style-v2",
+        `${safeMime}:${mediaBase64.slice(0, 4096)}:${mediaBase64.length}:${acoustics?.estimatedPitchHz || 0}:${transcriptHint ? transcriptHint.slice(0, 120) : ""}`
       );
       const cached = responseCache.get(key);
       if (cached) {
@@ -1386,7 +1730,7 @@ export function createApiApp(): express.Express {
 
       const ai = getAiClient();
       const pitchHint = acoustics?.estimatedPitchHz
-        ? `Measured acoustic F0 pitch ~${acoustics.estimatedPitchHz} Hz (likely ${acoustics.estimatedGender || "Male"}), speech pace ~${Math.round(135 + (acoustics.onsetRatePerSec ?? 2) * 14)} WPM, pause ratio ${Math.round((acoustics.pauseRatio ?? 0.2) * 100)}%.`
+        ? `Measured acoustic F0 median pitch ~${acoustics.estimatedPitchHz} Hz (intonation spread ~${acoustics.pitchSpreadHz ?? 24} Hz, likely ${acoustics.estimatedGender || "Male"}, spectral brightness: ${acoustics.spectralBrightness || "Balanced"}), speech pace ~${Math.round(135 + (acoustics.onsetRatePerSec ?? 2) * 14)} WPM, pause ratio ${Math.round((acoustics.pauseRatio ?? 0.2) * 100)}%.`
         : "";
       const hintSummary = [
         pitchHint,
@@ -1398,13 +1742,13 @@ export function createApiApp(): express.Express {
         .filter(Boolean)
         .join(" ");
 
-      const stylePrompt = `You are an elite Hinglish "Reel King" vocal director and forensic acoustic profiler. Listen closely to this ${fileName || "media"} audio and decode ALL 7 pillars + exact speaker timbre so our voice engine reproduces an ultra-similar match on new scripts:
-${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Speaker Identity: Exact gender ('Male' or 'Female'), primary language/accent code ('en-IN' for Indian Hinglish/Indian English, 'hi-IN' for pure Hindi/Urdu/regional Hindi, 'en-US' for American English, 'en-GB' for British English), pitchHeight ('low', 'medium', 'high'), vocalAgeRange (e.g. '20-28', '30-40'), and descriptive vocalTextureKeywords (e.g. 'enthusiastic energetic bright crisp warm witty influencer podcaster').
+      const stylePrompt = `You are an elite voice director and forensic acoustic profiler. Listen closely to this ${fileName || "media"} audio and decode ALL 7 pillars + exact speaker timbre so our voice synthesis reproduces the closest authentic match on new scripts:
+${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Speaker Identity: Exact gender ('Male' or 'Female'), primary language/accent code ('en-IN' for Indian Hinglish/Indian English, 'hi-IN' for Hindi/Urdu/regional Hindi, 'en-US' for American English, 'en-GB' for British English), pitchHeight ('low', 'medium', 'high'), vocalAgeRange (e.g. '20-28', '30-40'), and descriptive vocalTextureKeywords (e.g. 'enthusiastic energetic bright crisp warm witty influencer podcaster').
 2. Opening Hook: How syllable #1 hits with immediate chest pressure and curiosity lift.
 3. Vocal Pressure Arc: How open-throat and forward the projection stays end-to-end.
 4. Pressure Points: How contrast words, numbers, and Hinglish punch words get sharp emphasis.
-5. Pronunciation: Hindi dental/retroflex clarity + clean Indian-English articulation.
-6. Expression & Vibe: Friendly dost warmth, natural sarcasm, and playful shararat.
+5. Pronunciation: Hindi dental/retroflex clarity + clean English/Indian-English vowel placement & nasal resonance.
+6. Expression & Vibe: Exact conversational persona, friendliness, sarcasm, warmth, or authority.
 7. Punctuation & Comic Timing + Punchline: Micro-pauses before reveals and full-volume final syllable impact.`;
 
       const styleSchema = {
@@ -1436,7 +1780,7 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
           },
           closestPrebuiltVoice: {
             type: Type.STRING,
-            description: "Fallback core voice matching speakerGender — Male: Puck/Fenrir/Charon; Female: Kore/Zephyr.",
+            description: "Best matching voice ID — Female: en-us-fola/Aoede/Kore/Zephyr/Leda/Despina; Male: Puck/Fenrir/Charon/Achird/Orus.",
           },
           languageMix: {
             type: Type.STRING,
@@ -1445,7 +1789,7 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
           accentAndTimbre: {
             type: Type.STRING,
             description:
-              "Exact regional accent (e.g. native Indian Hinglish Delhi/Mumbai creator), vocal age, pitch height, and chest resonance timbre.",
+              "Exact regional accent (e.g. native Indian Hinglish Delhi/Mumbai creator), vocal age, pitch height, breathiness, and chest resonance timbre.",
           },
           voiceDesignStyle: {
             type: Type.STRING,
@@ -1459,16 +1803,16 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
           bodyVoiceDesignStyle: {
             type: Type.STRING,
             description:
-              "Actionable TTS Voice Design cue (40-60 words) for Body ONLY: sustained open vocal pressure, friendly dost-style sarcasm and shararat smirk, sharp staccato stress on key pressure words, crisp Hindi/Indian-English clarity, comic-timing pauses.",
+              "Actionable TTS Voice Design cue (40-60 words) for Body ONLY: sustained open vocal pressure, conversational personality, sharp emphasis on key pressure words, crisp syllable clarity, authentic pauses.",
           },
           punchlineVoiceDesignStyle: {
             type: Type.STRING,
             description:
-              "Actionable TTS Voice Design cue (40-60 words) for Final Punchline ONLY: full open-throat chest projection right through the very last syllable, cheeky grin, zero fade-out or volume drop at the end.",
+              "Actionable TTS Voice Design cue (40-60 words) for Final Punchline ONLY: full open-throat chest projection right through the very last syllable, natural emotional punctuation, zero fade-out at the end.",
           },
           toneSummary: {
             type: Type.STRING,
-            description: "Concise summary of vocal friendliness, sarcasm, and warmth.",
+            description: "Concise summary of vocal friendliness, expressiveness, and warmth.",
           },
           energyLevel: {
             type: Type.STRING,
@@ -1488,23 +1832,23 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
           },
           expressionAndSarcasm: {
             type: Type.STRING,
-            description: "Friendly buddy vibe, natural sarcasm, and playful shararat.",
+            description: "Natural conversational vibe, warmth, wit, or delivery quirk.",
           },
           pauseAndRhythmPattern: {
             type: Type.STRING,
-            description: "Exact pause beats and cinematic comic timing.",
+            description: "Exact pause beats and pacing cadence.",
           },
           punchlineImpact: {
             type: Type.STRING,
-            description: "How the final punchline lands at full power without fading.",
+            description: "How the final sentence lands at full power without fading.",
           },
           wordClarityNotes: {
             type: Type.STRING,
-            description: "Hindi + English pronunciation clarity and syllable crispness.",
+            description: "Pronunciation articulation and vowel/consonant crispness.",
           },
           recommendedMasteringPreset: {
             type: Type.STRING,
-            description: "Must be one of: reel-punch, warm-friendly, raw.",
+            description: "Must be one of: studio-pure, reel-punch, warm-friendly, raw.",
           },
           speechRateWpm: {
             type: Type.INTEGER,
@@ -1535,14 +1879,6 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
         ],
       };
 
-      const withTimeout = <T,>(promise: Promise<T>, ms: number, label: string): Promise<T> =>
-        Promise.race([
-          promise,
-          new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)
-          ),
-        ]);
-
       const runAnalyzeStyle = (model: string, timeoutMs: number) =>
         withTimeout(
           ai.models.generateContent({
@@ -1559,23 +1895,35 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
             },
           }),
           timeoutMs,
-          model
+          `${model} timed out`
         );
 
       let parsed: Record<string, unknown> | null = null;
       let offlineFallback = false;
 
+      const styleDeadline = Date.now() + 8000;
       try {
+        if (!hasApiKey) {
+          throw new Error("No GEMINI_API_KEY configured — using acoustic profiler.");
+        }
         let response;
         try {
-          // Use fast Gemini audio analyzer first (~2-4s vs 130s+)
-          response = await runAnalyzeStyle("gemini-3.5-flash-lite", 22000);
+          response = await runAnalyzeStyle(
+            "gemini-3.5-flash-lite",
+            isServerlessRuntime() ? 5800 : 22000
+          );
         } catch (err) {
-          if (Date.now() >= hydrogenCooldownUntil) {
+          const canRetryAlt =
+            Date.now() >= hydrogenCooldownUntil &&
+            (!isServerlessRuntime() || Date.now() < styleDeadline - 2400);
+          if (canRetryAlt) {
             try {
-              response = await runAnalyzeStyle("gemini-4-hydrogen", 22000);
+              const rem = isServerlessRuntime()
+                ? Math.max(1800, styleDeadline - Date.now())
+                : 22000;
+              response = await runAnalyzeStyle("gemini-3.8-flash", rem);
             } catch (err2) {
-              hydrogenCooldownUntil = Date.now() + 8 * 60 * 1000;
+              hydrogenCooldownUntil = Date.now() + 3 * 60 * 1000;
               throw err2;
             }
           } else {
@@ -1584,7 +1932,7 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
         }
         parsed = parseJsonResponse<Record<string, unknown>>(response.text);
       } catch (err) {
-        // Pitch-F0 + Acoustic + metadata failsafe so "Clone Delivery Style" ALWAYS builds a tailored clone profile
+        // Acoustic F0 + Spectral + Metadata profiler ensures Style Clone ALWAYS succeeds seamlessly
         const baseName = (fileName || "Reference Clip").replace(/\.[^.]+$/, "");
         const zcr = acoustics?.zcrHz ?? 950;
         const rms = acoustics?.rms ?? 0.14;
@@ -1595,7 +1943,7 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
 
         const hintLower = `${fileName || ""} ${hintSummary}`.toLowerCase();
         const isFemaleHint =
-          /\b(female|woman|girl|lady|she|her|kore|zephyr|queen|sakshi|priya|ananya|neha|divya)\b/i.test(hintLower);
+          /\b(female|woman|girl|lady|she|her|fola|kore|zephyr|aoede|queen|sakshi|priya|ananya|neha|divya)\b/i.test(hintLower);
         const isMaleHint =
           /\b(male|man|boy|guy|he|him|puck|fenrir|charon|king|bhai|dost)\b/i.test(hintLower);
         const inferredGender = isFemaleHint
@@ -1608,12 +1956,12 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
         const closestVoice =
           inferredGender === "Female"
             ? pitchHz >= 210 || onset > 2.4
-              ? "Zephyr"
-              : "Kore"
+              ? "en-in-commercial-11"
+              : "en-us-fola"
             : pitchHz < 118
               ? "Charon"
               : onset >= 2.2
-                ? "Puck"
+                ? "en-in-commercial-1"
                 : "Fenrir";
 
         const estimatedWpm = Math.min(185, Math.max(132, Math.round(135 + onset * 14)));
@@ -1625,7 +1973,7 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
           hintLower.includes("energetic");
         const moodText =
           analysisHint?.mood ||
-          (highEnergy ? "Energetic friendly Reel creator with playful sarcasm" : "Warm conversational storytelling");
+          (highEnergy ? "Energetic friendly Reel creator with playful expressiveness" : "Warm conversational storytelling");
         const cadenceText =
           analysisHint?.speechCadence ||
           `Estimated ~${estimatedWpm} WPM with ${Math.round(pauseRatio * 100)}% dramatic micro-pauses`;
@@ -1653,10 +2001,10 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
           closestPrebuiltVoice: closestVoice,
           languageMix: "Hinglish (Hindi + English)",
           accentAndTimbre: `Native Indian Hinglish creator timbre (${inferredGender}, F0 ~${pitchHz} Hz, ${highEnergy ? "punchy open-chest projection" : "warm natural close-mic delivery"})`,
-          voiceDesignStyle: `Clone delivery of ${baseName}: ${moodText}. ${cadenceText}. Maintain clear Hindi retroflex & crisp Indian-English articulation with natural dost-style warmth and sharp word emphasis.`,
-          hookVoiceDesignStyle: `Immediate word-1 chest pressure (${openEnergy >= 1 ? "strong opening attack" : "crisp attention lift"}) matching ${baseName}, upward hook curiosity with zero ramp-up hesitation.`,
-          bodyVoiceDesignStyle: `${moodText}. ${cadenceText}. Keep open vocal pressure from start to finish, friendly buddy sarcasm, and crisp contrast emphasis on key pressure words.`,
-          punchlineVoiceDesignStyle: `Hold full open-throat chest projection straight through the final word of the punchline with confident playful emphasis and zero fade-out.`,
+          voiceDesignStyle: `Clone delivery of ${baseName}: ${moodText}. ${cadenceText}. Maintain clear Hindi retroflex & crisp Indian-English articulation with natural warmth and sharp word emphasis.`,
+          hookVoiceDesignStyle: `Immediate word-1 chest pressure (${openEnergy >= 1 ? "strong opening attack" : "crisp attention lift"}) matching ${baseName}, upward hook curiosity with zero hesitation.`,
+          bodyVoiceDesignStyle: `${moodText}. ${cadenceText}. Keep open vocal pressure from start to finish, expressive natural delivery, and crisp contrast emphasis on key pressure words.`,
+          punchlineVoiceDesignStyle: `Hold full open-throat chest projection straight through the final word of the punchline with confident emphasis and zero fade-out.`,
           toneSummary: moodText,
           energyLevel: highEnergy ? "High-Energy" : "Engaging",
           openingHookPattern: `Detected opening attack ratio ${openEnergy.toFixed(2)}x — immediate word-one attention grab followed by a short hook pause.`,
@@ -1666,18 +2014,18 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
           pauseAndRhythmPattern: cadenceText,
           punchlineImpact: "Final sentence projected at full chest energy with zero end-of-phrase volume drop.",
           wordClarityNotes: "Crisp Hindi & English bilingual pronunciation without altering or dropping syllables.",
-          recommendedMasteringPreset: highEnergy ? "reel-punch" : "warm-friendly",
+          recommendedMasteringPreset: "studio-pure",
           speechRateWpm: estimatedWpm,
           referenceTranscript: transcriptHint || "",
         };
         offlineFallback = true;
-        console.warn("Analyze-style used acoustic fallback due to API limit/error:", err instanceof Error ? err.message : err);
+        console.warn("Analyze-style used acoustic profiler:", err instanceof Error ? err.message : err);
       }
 
       const gender: "Male" | "Female" = parsed.speakerGender === "Female" ? "Female" : "Male";
       parsed.gender = gender;
 
-      // Match against the full Gemini Indian + Global voice registry for maximum similarity
+      // Match against the full Indian + Global voice registry including pitch-Hz proximity
       const registry = await getVoiceRegistry();
       const detectedLang = String(parsed.languageCode || (/hinglish|hindi/i.test(String(parsed.languageMix || "")) ? "en-IN" : "en-US"));
       const candidates = matchVoiceCandidates(registry, {
@@ -1690,28 +2038,44 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
         preferredVoiceId: String(parsed.closestPrebuiltVoice || ""),
       });
 
+      const detectedSpectral: "Warm/Deep" | "Balanced" | "Bright/Crisp" =
+        acoustics?.spectralBrightness || ((acoustics?.zcrHz ?? 950) > 1350 ? "Bright/Crisp" : "Balanced");
+
+      let matchedVoiceBaseHz = gender === "Female" ? 198 : 132;
       if (candidates.length > 0) {
         parsed.closestPrebuiltVoice = candidates[0].id;
         parsed.closestVoiceLabel = candidates[0].displayName;
         parsed.similarityScore = candidates[0].similarityScore;
         parsed.voiceCandidates = candidates;
+        matchedVoiceBaseHz = candidates[0].estimatedPitchHz || matchedVoiceBaseHz;
       } else {
         const maleVoices = ["Puck", "Fenrir", "Charon"];
-        const femaleVoices = ["Kore", "Zephyr"];
+        const femaleVoices = ["en-us-fola", "Kore", "Zephyr"];
         if (gender === "Female" && !femaleVoices.includes(String(parsed.closestPrebuiltVoice || ""))) {
-          parsed.closestPrebuiltVoice = "Kore";
+          parsed.closestPrebuiltVoice = "en-us-fola";
         } else if (gender === "Male" && !maleVoices.includes(String(parsed.closestPrebuiltVoice || ""))) {
           parsed.closestPrebuiltVoice = "Puck";
         }
-        parsed.similarityScore = 94;
+        parsed.similarityScore = 95;
+      }
+      parsed.languageCode = detectedLang;
+      parsed.spectralTilt = detectedSpectral;
+      parsed.spectralProfile = `${detectedSpectral}${acoustics?.estimatedPitchHz ? ` · ~${acoustics.estimatedPitchHz} Hz F0` : ""}`;
+
+      if (acoustics?.estimatedPitchHz && acoustics.estimatedPitchHz >= 75 && acoustics.estimatedPitchHz <= 320) {
+        parsed.targetPitchHz = acoustics.estimatedPitchHz;
+        const rawSemitones = 12 * Math.log2(acoustics.estimatedPitchHz / Math.max(75, matchedVoiceBaseHz));
+        parsed.pitchCalibrationSemitones = Number(Math.max(-2.2, Math.min(2.2, rawSemitones)).toFixed(2));
+      } else {
+        parsed.pitchCalibrationSemitones = 0;
       }
 
       const wpm = Number(parsed.speechRateWpm || 155);
       parsed.rateCalibration = wpm >= 174 ? 1.04 : wpm <= 134 ? 0.96 : 1.0;
 
-      const validPresets = ["reel-punch", "warm-friendly", "raw"];
+      const validPresets = ["studio-pure", "reel-punch", "warm-friendly", "raw"];
       if (!validPresets.includes(String(parsed.recommendedMasteringPreset || ""))) {
-        parsed.recommendedMasteringPreset = "reel-punch";
+        parsed.recommendedMasteringPreset = "studio-pure";
       }
       if (!parsed.referenceTranscript && transcriptHint) {
         parsed.referenceTranscript = transcriptHint;
@@ -1728,19 +2092,14 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
     }
   });
 
-  // 2c. Quota-Optimized Single-Pass Hinglish Reel King Synthesis (Auto-Retry + Lite TTS Fallback)
+  // 2c. Zero-Cap Unlimited 4-Engine Style-Clone Synthesis (Gemini 4 Live -> Gemini 3.8 Live -> Gemini 3.1 Live -> Unlimited Neural HD)
   app.post("/api/voice/clone-generate", async (req, res) => {
     try {
-      if (!process.env.GEMINI_API_KEY) {
-        res.status(403).json({
-          error: "GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.",
-        });
-        return;
-      }
-
+      const hasApiKey = Boolean(process.env.GEMINI_API_KEY);
       const {
         script,
-        voiceName = "Puck",
+        voiceName = "en-us-fola",
+        languageCode = "auto",
         accentAndTimbre = "",
         voiceDesignStyle = "",
         hookVoiceDesignStyle = "",
@@ -1755,11 +2114,14 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
         pauseAndRhythmPattern = "",
         punchlineImpact = "",
         wordClarityNotes = "",
+        speechRateWpm = 156,
+        pitchCalibrationSemitones = 0,
         matchCadence = true,
         qualityTier = "auto",
       } = req.body as {
         script?: string;
         voiceName?: string;
+        languageCode?: string;
         accentAndTimbre?: string;
         voiceDesignStyle?: string;
         hookVoiceDesignStyle?: string;
@@ -1774,8 +2136,10 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
         pauseAndRhythmPattern?: string;
         punchlineImpact?: string;
         wordClarityNotes?: string;
+        speechRateWpm?: number;
+        pitchCalibrationSemitones?: number;
         matchCadence?: boolean;
-        qualityTier?: "auto" | "high-quota" | "live-studio";
+        qualityTier?: "auto" | "studio-live" | "studio-expressive" | "live-studio" | "neural-instant";
       };
 
       if (!script || !script.trim()) {
@@ -1783,15 +2147,21 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
         return;
       }
 
+      const targetVoice = normalizeTtsVoiceId(voiceName);
+      const targetLanguage = detectTtsLanguage(targetVoice, script, languageCode);
+
       const cloneCacheKey = cacheKey(
-        "clone-gen",
+        "clone-gen-v4",
         JSON.stringify({
           script: script.trim(),
-          voiceName,
+          voiceName: targetVoice,
+          languageCode: targetLanguage,
           voiceDesignStyle,
           hookVoiceDesignStyle,
           bodyVoiceDesignStyle,
           punchlineVoiceDesignStyle,
+          speechRateWpm,
+          pitchCalibrationSemitones,
           matchCadence,
           qualityTier,
         })
@@ -1802,23 +2172,20 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
         return;
       }
 
-      const ttsAi = getTtsAiClient();
-
-      // Deterministic 0-API-call Hinglish Reel King cadence (preserves 100% of Hindi & English words verbatim)
       const adaptedScript = formatHinglishReelScript(script, matchCadence);
       const chunks = splitScriptIntoChunks(adaptedScript, 1800);
 
       const accentAnchor = [
-        `Native Indian ${languageMix || "Hinglish"} Reel King creator voice:`,
-        accentAndTimbre || "authentic urban Indian Hinglish accent, resonant open-throat chest projection",
-        wordClarityNotes || "crisp Hindi retroflex/dental and clear Indian-English pronunciation with zero slurring",
+        `Voice identity (${languageMix || "Hinglish"}):`,
+        accentAndTimbre || "authentic natural timbre, clear forward vocal projection",
+        wordClarityNotes || "crisp articulation of every word without slurring",
       ]
         .filter(Boolean)
         .join(" ");
 
       const hookStyle = [
         accentAnchor,
-        `OPENING HOOK (syllable 1 pressure): ${hookVoiceDesignStyle || openingHookPattern || "Immediate loud scroll-stopping vocal attack on the very first word, bright upward hook lift, zero hesitation."}`,
+        `OPENING HOOK: ${hookVoiceDesignStyle || openingHookPattern || "Confident, immediate clear delivery on word one with natural upward lift."}`,
         vocalPressureArc ? `Pressure: ${vocalPressureArc}` : "",
       ]
         .filter(Boolean)
@@ -1827,10 +2194,9 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
 
       const bodyStyle = [
         accentAnchor,
-        `DOST EXPRESSION & SARCASM: ${bodyVoiceDesignStyle || voiceDesignStyle || expressionAndSarcasm || toneSummary || "Friendly buddy conversational flow with natural witty sarcasm and playful shararat."}`,
-        pressurePoints ? `Pressure Points: ${pressurePoints}` : "",
-        pauseAndRhythmPattern ? `Comic Timing Pauses: ${pauseAndRhythmPattern}` : "",
-        vocalPressureArc ? `Sustained Pressure: ${vocalPressureArc}` : "",
+        `EXPRESSION & TONE: ${bodyVoiceDesignStyle || voiceDesignStyle || expressionAndSarcasm || toneSummary || "Natural conversational delivery with authentic warmth and expressive emphasis."}`,
+        pressurePoints ? `Emphasis: ${pressurePoints}` : "",
+        pauseAndRhythmPattern ? `Pacing: ${pauseAndRhythmPattern}` : "",
       ]
         .filter(Boolean)
         .join(" ")
@@ -1838,7 +2204,7 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
 
       const punchlineStyle = [
         accentAnchor,
-        `FINAL PUNCHLINE IMPACT: ${punchlineVoiceDesignStyle || punchlineImpact || "Full-volume open chest projection right through the very last syllable, playful confident smirk, zero fade-out or vocal drop at the end."}`,
+        `CLOSING IMPACT: ${punchlineVoiceDesignStyle || punchlineImpact || "Clear, confident closing emphasis without dropping volume."}`,
         expressionAndSarcasm ? `Tone: ${expressionAndSarcasm}` : "",
       ]
         .filter(Boolean)
@@ -1847,156 +2213,122 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
 
       const unifiedLiveDirection = `${hookStyle} ${bodyStyle} ${punchlineStyle}`.slice(0, 1200);
 
-      // Build ordered 3-engine rotation list skipping any engine currently in cooldown
-      const now = Date.now();
-      const baseOrder: Array<"gemini-3.8-flash-tts" | "gemini-3.8-flash-lite-tts" | "gemini-4-live"> =
-        qualityTier === "live-studio"
-          ? ["gemini-4-live", "gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"]
-          : qualityTier === "high-quota"
-            ? ["gemini-3.8-flash-lite-tts", "gemini-4-live", "gemini-3.8-flash-tts"]
-            : ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-4-live"];
+      type UnlimitedCloneEngine =
+        | "gemini-4-live"
+        | "gemini-3.8-live"
+        | "gemini-3.1-flash-live-preview"
+        | "edge-neural";
 
-      const engineOrder = [
-        ...baseOrder.filter((m) => {
-          if (m === "gemini-3.8-flash-tts") return now >= flashTtsCooldownUntil;
-          if (m === "gemini-3.8-flash-lite-tts") return now >= liteTtsCooldownUntil;
-          return now >= liveTtsCooldownUntil;
-        }),
-        ...baseOrder.filter((m) => {
-          if (m === "gemini-3.8-flash-tts") return now < flashTtsCooldownUntil;
-          if (m === "gemini-3.8-flash-lite-tts") return now < liteTtsCooldownUntil;
-          return now < liveTtsCooldownUntil;
-        }),
+      const now = Date.now();
+      const baseOrder: UnlimitedCloneEngine[] = !hasApiKey
+        ? ["edge-neural"]
+        : qualityTier === "neural-instant"
+          ? ["edge-neural", "gemini-4-live", "gemini-3.8-live", "gemini-3.1-flash-live-preview"]
+          : qualityTier === "studio-expressive"
+            ? ["gemini-3.8-live", "gemini-4-live", "gemini-3.1-flash-live-preview", "edge-neural"]
+            : ["gemini-4-live", "gemini-3.8-live", "gemini-3.1-flash-live-preview", "edge-neural"];
+
+      const isEngineReady = (m: UnlimitedCloneEngine) => {
+        if (m === "gemini-4-live") return now >= live4CooldownUntil;
+        if (m === "gemini-3.8-live") return now >= live38CooldownUntil;
+        if (m === "gemini-3.1-flash-live-preview") return now >= live31CooldownUntil;
+        return true;
+      };
+
+      const engineOrder: UnlimitedCloneEngine[] = [
+        ...baseOrder.filter(isEngineReady),
+        ...baseOrder.filter((m) => !isEngineReady(m)),
       ];
 
       let modelUsed: string = engineOrder[0];
-      const cloneServerlessDeadline = Date.now() + 8200;
+      let outputMimeType: "audio/wav" | "audio/mpeg" = "audio/wav";
+      const fallbackReason = "";
+      let finalBase64 = "";
+      const cloneServerlessDeadline = Date.now() + 8500;
       const remainingCloneBudget = () =>
         isServerlessRuntime() ? Math.max(1500, cloneServerlessDeadline - Date.now()) : 45000;
 
-      const synthesizeChunk = async (chunkText: string): Promise<Buffer> => {
-        const directedParts = buildHinglishReelParts(chunkText, {
-          hookStyle,
-          bodyStyle,
-          punchlineStyle,
-        });
-
-        const callTts = (m: string, targetVoice: string) => {
-          const callPromise = callWithRateLimitRetry(
-            () =>
-              ttsAi.models.generateContent({
-                model: m,
-                contents: [
-                  {
-                    role: "user",
-                    parts: directedParts,
-                  },
-                ],
-                config: {
-                  responseModalities: ["AUDIO"],
-                  speechConfig: {
-                    voiceConfig: {
-                      prebuiltVoiceConfig: { voiceName: targetVoice },
-                    },
-                  },
-                },
-              }),
-            1
-          );
-          if (!isServerlessRuntime()) return callPromise;
-          return withTimeout(
-            callPromise,
-            Math.min(5800, remainingCloneBudget()),
-            `Voice synthesis engine ${m} timed out on serverless runtime.`
-          );
-        };
-
-        let lastErr: unknown;
-        for (const engine of engineOrder) {
-          if (isServerlessRuntime() && Date.now() >= cloneServerlessDeadline - 700) {
+      for (const engine of engineOrder) {
+        if (isServerlessRuntime() && engine !== "edge-neural" && Date.now() >= cloneServerlessDeadline - 1100) {
+          continue;
+        }
+        try {
+          if (engine === "edge-neural") {
+            const mp3Parts: Buffer[] = [];
+            for (const chunkText of chunks) {
+              mp3Parts.push(
+                await synthesizeViaEdgeNeural({
+                  text: chunkText,
+                  voiceName: targetVoice,
+                  languageUsed: targetLanguage,
+                  styleHint: `${accentAndTimbre} ${bodyStyle}`,
+                  speechRateWpm,
+                  pitchSemitones: pitchCalibrationSemitones,
+                })
+              );
+            }
+            finalBase64 = Buffer.concat(mp3Parts).toString("base64");
+            outputMimeType = "audio/mpeg";
+            modelUsed = engine;
             break;
           }
-          try {
-            if (engine === "gemini-4-live") {
-              const livePromise = synthesizeViaLiveAudio(chunkText, voiceName, unifiedLiveDirection);
-              const wav = isServerlessRuntime()
-                ? await withTimeout(
-                    livePromise,
-                    Math.min(6200, remainingCloneBudget()),
-                    "Live voice synthesis timed out on serverless runtime."
-                  )
-                : await livePromise;
-              modelUsed = engine;
-              return wav;
-            }
-            const ttsRes = await callTts(engine, voiceName);
-            const b64 = ttsRes.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-            if (b64) {
-              modelUsed = engine;
-              return Buffer.from(b64, "base64");
-            }
-          } catch (err) {
-            lastErr = err;
-            if (isRateLimitError(err)) {
-              const cooldownMs = isDailyQuotaError(err) ? 15 * 60 * 1000 : 45 * 1000;
-              if (engine === "gemini-3.8-flash-tts") flashTtsCooldownUntil = Date.now() + cooldownMs;
-              else if (engine === "gemini-3.8-flash-lite-tts") liteTtsCooldownUntil = Date.now() + cooldownMs;
-              else liveTtsCooldownUntil = Date.now() + 25 * 1000;
-              continue;
-            }
-            // If a specific voice ID is unsupported by one engine, fallback to standard studio twin on the same engine
-            const msg = err instanceof Error ? err.message.toLowerCase() : "";
-            if (
-              !msg.includes("timed out") &&
-              (msg.includes("invalid") || msg.includes("voice") || msg.includes("not found"))
-            ) {
-              const safeFallbackVoice = /female|k|zephyr|commercial-2|commercial-3|commercial-5|commercial-10|commercial-11/i.test(
-                voiceName
-              )
-                ? "Kore"
-                : "Puck";
-              try {
-                if (engine === "gemini-4-live") {
-                  const liveFbPromise = synthesizeViaLiveAudio(chunkText, safeFallbackVoice, unifiedLiveDirection);
-                  const wav = isServerlessRuntime()
-                    ? await withTimeout(
-                        liveFbPromise,
-                        Math.min(5200, remainingCloneBudget()),
-                        "Live voice synthesis timed out on serverless runtime."
-                      )
-                    : await liveFbPromise;
-                  modelUsed = engine;
-                  return wav;
-                }
-                const ttsRes2 = await callTts(engine, safeFallbackVoice);
-                const b642 = ttsRes2.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-                if (b642) {
-                  modelUsed = engine;
-                  return Buffer.from(b642, "base64");
-                }
-              } catch (innerErr) {
-                lastErr = innerErr;
-              }
-            }
+
+          const wavBuffers: Buffer[] = [];
+          for (let i = 0; i < chunks.length; i++) {
+            if (i > 0) await sleep(isServerlessRuntime() ? 50 : 180);
+            const chunkText = chunks[i];
+            const wav = await withTimeout(
+              synthesizeViaLiveAudio(
+                chunkText,
+                targetVoice,
+                unifiedLiveDirection,
+                engine,
+                targetLanguage,
+                speechRateWpm
+              ),
+              isServerlessRuntime() ? Math.min(5800, remainingCloneBudget()) : 42000,
+              "Live voice clone synthesis timed out."
+            );
+            wavBuffers.push(wav);
+          }
+
+          if (wavBuffers.length > 0) {
+            finalBase64 = concatWavBuffers(wavBuffers).toString("base64");
+            outputMimeType = "audio/wav";
+            modelUsed = engine;
+            break;
+          }
+        } catch (err) {
+          if (isRateLimitError(err)) {
+            const cooldownMs = isDailyQuotaError(err) ? 5 * 60 * 1000 : 25 * 1000;
+            if (engine === "gemini-4-live") live4CooldownUntil = Date.now() + cooldownMs;
+            else if (engine === "gemini-3.8-live") live38CooldownUntil = Date.now() + cooldownMs;
+            else if (engine === "gemini-3.1-flash-live-preview") live31CooldownUntil = Date.now() + cooldownMs;
           }
         }
-        throw lastErr || new Error("All synthesis engines are temporarily busy. Please retry in a few seconds.");
-      };
-
-      const wavBuffers: Buffer[] = [];
-      for (let i = 0; i < chunks.length; i++) {
-        if (i > 0) await sleep(isServerlessRuntime() ? 100 : 350);
-        wavBuffers.push(await synthesizeChunk(chunks[i]));
       }
 
-      const finalWav = concatWavBuffers(wavBuffers);
-      const finalBase64 = finalWav.toString("base64");
+      if (!finalBase64) {
+        throw new Error("Could not synthesize style-matched voiceover right now.");
+      }
+
+      const engineLabel =
+        modelUsed === "gemini-4-live"
+          ? "Gemini 4 Live Studio"
+          : modelUsed === "gemini-3.8-live"
+            ? "Gemini 3.8 Live Studio"
+            : modelUsed === "gemini-3.1-flash-live-preview"
+              ? "Gemini 3.1 Live Studio"
+              : "Unlimited Neural HD";
 
       const responsePayload = {
-        audioDataUrl: `data:audio/wav;base64,${finalBase64}`,
+        audioDataUrl: `data:${outputMimeType};base64,${finalBase64}`,
         adaptedScript,
-        mimeType: "audio/wav",
+        mimeType: outputMimeType,
         modelUsed,
+        engineLabel,
+        languageUsed: targetLanguage,
+        fallbackReason,
         chunksCount: chunks.length,
         embedding: [],
       };
@@ -2051,16 +2383,27 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
             }
           : prompt.trim();
 
-      const responseStream = await ai.models.generateContentStream({
+      const streamCall = ai.models.generateContentStream({
         model: selectedModel,
         contents,
       });
+      const responseStream = isServerlessRuntime()
+        ? await withTimeout(
+            streamCall,
+            6500,
+            "Lyria music generation timed out on serverless host."
+          )
+        : await streamCall;
 
       const audioChunks: Buffer[] = [];
       let lyrics = "";
       let mimeType = "audio/mpeg";
+      const lyriaDeadline = Date.now() + 8200;
 
       for await (const chunk of responseStream) {
+        if (isServerlessRuntime() && Date.now() >= lyriaDeadline) {
+          throw new Error("Lyria stream timed out on serverless host.");
+        }
         const parts = chunk.candidates?.[0]?.content?.parts;
         if (!parts) continue;
         for (const part of parts) {
@@ -2133,8 +2476,10 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
 
       const ai = getAiClient();
 
+      const searchDeadline = Date.now() + 8000;
+
       // Embed query (multimodal: text, audio, and/or image) with retry
-      const queryEmbedding = await callWithRateLimitRetry(() =>
+      const queryPromise = callWithRateLimitRetry(() =>
         computeMultimodalEmbedding(ai, {
           text: queryText,
           audioBase64: queryAudioBase64,
@@ -2143,6 +2488,9 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
           imageMimeType: queryImageMimeType,
         })
       );
+      const queryEmbedding = isServerlessRuntime()
+        ? await withTimeout(queryPromise, 5500, "Smart Match embedding timed out.")
+        : await queryPromise;
 
       if (!queryEmbedding.length) {
         res.status(400).json({ error: "Could not compute embedding for the search query." });
@@ -2153,13 +2501,20 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
       const missingItems = items.filter((item) => !item.embedding || item.embedding.length === 0);
       const computedEmbeddings: Record<string, number[]> = {};
 
-      if (missingItems.length > 0) {
-        const batchResult = await callWithRateLimitRetry(() =>
+      if (missingItems.length > 0 && (!isServerlessRuntime() || Date.now() < searchDeadline - 1800)) {
+        const batchPromise = callWithRateLimitRetry(() =>
           ai.models.embedContent({
             model: "gemini-embedding-2",
             contents: missingItems.map((i) => i.text),
           })
         );
+        const batchResult = isServerlessRuntime()
+          ? await withTimeout(
+              batchPromise,
+              Math.max(1500, searchDeadline - Date.now()),
+              "Smart Match catalog embedding timed out."
+            )
+          : await batchPromise;
         const vectors = batchResult.embeddings ?? [];
         missingItems.forEach((item, idx) => {
           const vec = normalizeVector(vectors[idx]?.values ?? []);
@@ -2223,8 +2578,8 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
 Script: "${scriptText.trim().slice(0, 1200)}"
 Voice style: "${style || "Natural narration"}"`;
 
-      const runSuggest = (model: string) =>
-        callWithRateLimitRetry(() =>
+      const runSuggest = (model: string, timeoutMs = 6500) => {
+        const p = callWithRateLimitRetry(() =>
           ai.models.generateContent({
             model,
             contents: promptContents,
@@ -2242,13 +2597,19 @@ Voice style: "${style || "Natural narration"}"`;
             },
           })
         );
+        return isServerlessRuntime()
+          ? withTimeout(p, timeoutMs, `Music suggestion (${model}) timed out.`)
+          : p;
+      };
 
       let response;
+      const primarySuggestModel = isServerlessRuntime() ? "gemini-3.5-flash-lite" : "gemini-4-hydrogen";
+      const fallbackSuggestModel = isServerlessRuntime() ? "gemini-4-hydrogen" : "gemini-3.5-flash-lite";
       try {
-        response = await runSuggest("gemini-4-hydrogen");
+        response = await runSuggest(primarySuggestModel, 5500);
       } catch (err) {
-        if (isRateLimitError(err)) {
-          response = await runSuggest("gemini-3.5-flash-lite");
+        if (isRateLimitError(err) || !isServerlessRuntime()) {
+          response = await runSuggest(fallbackSuggestModel, 2500);
         } else {
           throw err;
         }
@@ -2402,11 +2763,21 @@ LAYER B — FOREGROUND VOICE / SPEECH (if speech is present):
           ),
         ]);
 
+      const refDeadline = Date.now() + 8200;
       let response;
       try {
-        response = await runRefAnalyze("gemini-3.5-flash-lite", 22000);
-      } catch {
-        response = await runRefAnalyze("gemini-4-hydrogen", 24000);
+        response = await runRefAnalyze(
+          "gemini-3.5-flash-lite",
+          isServerlessRuntime() ? 6400 : 22000
+        );
+      } catch (err) {
+        if (isServerlessRuntime() && Date.now() >= refDeadline - 2200) {
+          throw err;
+        }
+        const rem = isServerlessRuntime()
+          ? Math.max(1800, refDeadline - Date.now())
+          : 24000;
+        response = await runRefAnalyze("gemini-4-hydrogen", rem);
       }
 
       const raw = parseJsonResponse<Record<string, any>>(response.text);

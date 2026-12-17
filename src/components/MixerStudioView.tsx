@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Layers, Mic, Music, Play, Search, Sliders, Square, Upload, Volume2 } from "lucide-react";
-import type { LibraryItem, MixerSettings } from "../types/studio";
+import type { LibraryItem, MixerSettings, VoiceMasteringPreset } from "../types/studio";
 import { decodeAudioDataUrl, masterVoiceWav, renderCombinedMixWav } from "../utils/audioMixer";
 import { generateLocalUnderscoreWav, LOCAL_SYNTH_PRESETS, type LocalSynthStyle } from "../utils/audioSynth";
 import { fileToBase64, formatDuration, getAudioDataUrl } from "../utils/audioStorage";
@@ -282,6 +282,9 @@ export function MixerStudioView({
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const ctx = new AudioCtx();
+      if (ctx.state === "suspended") {
+        await ctx.resume();
+      }
       previewCtxRef.current = ctx;
       const arr = await rendered.blob.arrayBuffer();
       const buf = await ctx.decodeAudioData(arr);
@@ -430,7 +433,10 @@ export function MixerStudioView({
                   type="file"
                   accept="audio/*,.mp3,.wav,.m4a,.ogg"
                   className="hidden"
-                  onChange={(e) => handleQuickUpload(e.target.files?.[0], "voice")}
+                  onChange={(e) => {
+                    void handleQuickUpload(e.target.files?.[0], "voice");
+                    e.target.value = "";
+                  }}
                 />
                 <Volume2 className="w-4 h-4 text-zinc-400" />
               </div>
@@ -488,12 +494,13 @@ export function MixerStudioView({
                   onChange={(e) =>
                     onUpdateSettings({
                       ...settings,
-                      voiceMastering: e.target.value as "reel-punch" | "warm-friendly" | "raw",
+                      voiceMastering: e.target.value as VoiceMasteringPreset,
                     })
                   }
                   className="w-full text-xs bg-zinc-50 border border-zinc-200 rounded-lg px-2.5 py-2 text-zinc-900 focus:outline-none focus:border-zinc-950"
                 >
                   <option value="raw">Original (Keep Source Audio)</option>
+                  <option value="studio-pure">Google Studio Pure (48 kHz Uncolored)</option>
                   <option value="reel-punch">Reel Punch (48 kHz EQ + Comp)</option>
                   <option value="warm-friendly">Warm Friendly Broadcast (48 kHz)</option>
                 </select>
@@ -564,7 +571,10 @@ export function MixerStudioView({
                   type="file"
                   accept="audio/*,.mp3,.wav,.m4a,.ogg"
                   className="hidden"
-                  onChange={(e) => handleQuickUpload(e.target.files?.[0], "music")}
+                  onChange={(e) => {
+                    void handleQuickUpload(e.target.files?.[0], "music");
+                    e.target.value = "";
+                  }}
                 />
                 <Volume2 className="w-4 h-4 text-orange-500" />
               </div>

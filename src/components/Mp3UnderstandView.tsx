@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AudioLines,
   Copy,
@@ -15,6 +15,11 @@ import type { AudioAnalysisResult, LibraryItem } from "../types/studio";
 import { fileToBase64, formatDuration } from "../utils/audioStorage";
 import { decodeAudioDataUrl, extractCompactWavForAnalysis } from "../utils/audioMixer";
 import { safeFetchJson } from "../utils/apiClient";
+import {
+  formatMicError,
+  startMicRecording,
+  type ActiveMicSession,
+} from "../utils/micRecorder";
 import { WaveformPlayer } from "./WaveformPlayer";
 
 interface Mp3UnderstandViewProps {
@@ -46,8 +51,7 @@ export function Mp3UnderstandView({
   onSendToVoiceStyleClone,
 }: Mp3UnderstandViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
+  const micSessionRef = useRef<ActiveMicSession | null>(null);
 
   const [fileName, setFileName] = useState<string>("");
   const [mimeType, setMimeType] = useState<string>("audio/mpeg");
@@ -56,6 +60,7 @@ export function Mp3UnderstandView({
   const [durationSec, setDurationSec] = useState<number>(0);
 
   const [isRecording, setIsRecording] = useState(false);
+  const [recordingSec, setRecordingSec] = useState(0);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [error, setError] = useState<string>("");
   const [copied, setCopied] = useState(false);
@@ -66,13 +71,36 @@ export function Mp3UnderstandView({
 
   const isVideoFile = mimeType.startsWith("video/") || fileName.toLowerCase().endsWith(".mp4");
 
-  const loadBlob = async (file: Blob, name: string, mime: string) => {
+  useEffect(() => {
+    if (!isRecording) {
+      setRecordingSec(0);
+      return;
+    }
+    const id = setInterval(() => {
+      setRecordingSec((s) => s + 1);
+    }, 1000);
+    return () => clearInterval(id);
+  }, [isRecording]);
+
+  useEffect(() => {
+    return () => {
+      micSessionRef.current?.cancel();
+      micSessionRef.current = null;
+    };
+  }, []);
+
+  const loadBlob = async (
+    file: Blob,
+    name: string,
+    mime: string,
+    precomputed?: { base64: string; dataUrl: string; durationSec?: number }
+  ) => {
     setError("");
     setAnalysis(null);
     setTranscript("");
     setSavedItem(null);
 
-    const { base64, dataUrl } = await fileToBase64(file);
+    const { base64, dataUrl } = precomputed ?? (await fileToBase64(file));
     setFileName(name);
     setMimeType(mime || (name.toLowerCase().endsWith(".mp4") ? "video/mp4" : "audio/mpeg"));
     setAudioBase64(base64);
@@ -82,7 +110,7 @@ export function Mp3UnderstandView({
       const decoded = await decodeAudioDataUrl(dataUrl);
       setDurationSec(decoded.duration);
     } catch {
-      setDurationSec(0);
+      setDurationSec(precomputed?.durationSec ?? 0);
     }
   };
 
@@ -97,32 +125,32 @@ export function Mp3UnderstandView({
 
   const toggleRecording = async () => {
     if (isRecording) {
-      mediaRecorderRef.current?.stop();
+      const session = micSessionRef.current;
+      micSessionRef.current = null;
       setIsRecording(false);
+      if (!session) return;
+      try {
+        const rec = await session.stop();
+        await loadBlob(rec.blob, rec.fileName, rec.mimeType, {
+          base64: rec.base64,
+          dataUrl: rec.dataUrl,
+          durationSec: rec.durationSec,
+        });
+      } catch (err) {
+        setError(formatMicError(err));
+      }
       return;
     }
+
     setError("");
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream);
-      chunksRef.current = [];
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) chunksRef.current.push(e.data);
-      };
-      recorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(chunksRef.current, { type: recorder.mimeType || "audio/webm" });
-        await loadBlob(
-          blob,
-          `mic-recording-${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }).replace(/[:\s]/g, "-")}.webm`,
-          recorder.mimeType || "audio/webm"
-        );
-      };
-      recorder.start();
-      mediaRecorderRef.current = recorder;
+      const session = await startMicRecording();
+      micSessionRef.current = session;
       setIsRecording(true);
-    } catch {
-      setError("Microphone access was denied or unavailable in this browser.");
+    } catch (err) {
+      micSessionRef.current = null;
+      setIsRecording(false);
+      setError(formatMicError(err));
     }
   };
 
@@ -134,15 +162,22 @@ export function Mp3UnderstandView({
       let payloadBase64 = audioBase64;
       let payloadMime = mimeType;
 
-      if (audioDataUrl && audioBase64.length > 15 * 1024 * 1024) {
-        const compact = await extractCompactWavForAnalysis(audioDataUrl, 45);
-        if (compact) {
+      // Keep request body safely below Netlify's 6 MB Lambda payload cap
+      if (audioDataUrl && audioBase64.length > 3 * 1024 * 1024) {
+        const compact = await extractCompactWavForAnalysis(audioDataUrl, 28);
+        if (compact && compact.base64.length <= 4.5 * 1024 * 1024) {
           payloadBase64 = compact.base64;
           payloadMime = compact.mimeType;
-        } else {
-          throw new Error(
-            "Media file is too large for live upload (limit ~15 MB). Please trim the clip or export a smaller MP3."
-          );
+        } else if (audioBase64.length > 4.5 * 1024 * 1024) {
+          const tighter = await extractCompactWavForAnalysis(audioDataUrl, 16);
+          if (tighter) {
+            payloadBase64 = tighter.base64;
+            payloadMime = tighter.mimeType;
+          } else {
+            throw new Error(
+              "Media file is too large for live upload (limit ~4 MB compressed audio). Please trim the clip or export a smaller MP3."
+            );
+          }
         }
       }
 
@@ -213,7 +248,7 @@ export function Mp3UnderstandView({
         <div className="flex items-center gap-3 shrink-0">
           <button
             type="button"
-            onClick={toggleRecording}
+            onClick={() => void toggleRecording()}
             className={`inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               isRecording
                 ? "bg-red-600 text-white border-red-600 hover:bg-red-700"
@@ -221,7 +256,7 @@ export function Mp3UnderstandView({
             }`}
           >
             {isRecording ? <Square className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-            {isRecording ? "Stop Recording" : "Record Mic"}
+            {isRecording ? `Stop Recording (${formatDuration(recordingSec)})` : "Record Mic"}
           </button>
           <button
             type="button"
@@ -236,17 +271,44 @@ export function Mp3UnderstandView({
             type="file"
             accept="audio/*,video/mp4,video/webm,video/quicktime,.mp3,.mp4,.wav,.m4a,.ogg,.webm,.mov"
             className="hidden"
-            onChange={(e) => handleFileChange(e.target.files?.[0])}
+            onChange={(e) => {
+              void handleFileChange(e.target.files?.[0]);
+              e.target.value = "";
+            }}
           />
         </div>
       </div>
+
+      {isRecording && (
+        <div className="border border-red-200 bg-red-50 text-red-900 rounded-xl px-4 py-3 text-sm flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <span className="w-2.5 h-2.5 rounded-full bg-red-600 animate-pulse shrink-0" />
+            <span>
+              Recording from microphone (<span className="font-mono tabular-nums">{formatDuration(recordingSec)}</span>) — speak normally, then click <strong>Stop Recording</strong>.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void toggleRecording()}
+            className="px-3 py-1 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md transition-colors cursor-pointer"
+          >
+            Finish & Load Clip
+          </button>
+        </div>
+      )}
+
+      {error && (
+        <div className="border border-red-200 bg-red-50 text-red-800 rounded-xl px-4 py-3 text-sm">
+          {error}
+        </div>
+      )}
 
       {!audioDataUrl ? (
         <div
           onDragOver={(e) => e.preventDefault()}
           onDrop={(e) => {
             e.preventDefault();
-            handleFileChange(e.dataTransfer.files?.[0]);
+            void handleFileChange(e.dataTransfer.files?.[0]);
           }}
           className="border border-dashed border-zinc-300 bg-white rounded-xl p-12 text-center hover:border-zinc-400 transition-colors"
         >
@@ -259,7 +321,19 @@ export function Mp3UnderstandView({
           <p className="text-sm text-zinc-500 mt-1 max-w-md mx-auto">
             Analyze speech transcripts, vocal cadence, and mood, then clone the delivery style for new scripts or generate matching background music.
           </p>
-          <div className="mt-6 flex items-center justify-center gap-3">
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => void toggleRecording()}
+              className={`inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg border transition-colors cursor-pointer ${
+                isRecording
+                  ? "bg-red-600 text-white border-red-600 hover:bg-red-700"
+                  : "bg-white text-zinc-800 border-zinc-200 hover:bg-zinc-50"
+              }`}
+            >
+              {isRecording ? <Square className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+              {isRecording ? `Stop (${formatDuration(recordingSec)})` : "Record Live Mic"}
+            </button>
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
@@ -340,12 +414,6 @@ export function Mp3UnderstandView({
               </button>
             </div>
           </div>
-
-          {error && (
-            <div className="border border-red-200 bg-red-50 text-red-800 rounded-xl px-4 py-3 text-sm">
-              {error}
-            </div>
-          )}
 
           {isAnalyzing && (
             <div className="border border-zinc-200 bg-white rounded-xl p-6 space-y-4 animate-pulse">

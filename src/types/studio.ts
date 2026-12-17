@@ -28,10 +28,14 @@ export interface VoiceMatchCandidate {
   similarityScore: number;
 }
 
+export type VoiceMasteringPreset = "studio-pure" | "reel-punch" | "warm-friendly" | "raw";
+
 export interface VoiceStyleProfile {
   id: string;
   name: string;
   gender: VoiceGender;
+  languageCode?: string;
+  spectralProfile?: string;
   sourceFileName: string;
   sourceMimeType: string;
   closestPrebuiltVoice: string;
@@ -53,9 +57,12 @@ export interface VoiceStyleProfile {
   pauseAndRhythmPattern: string;
   punchlineImpact: string;
   wordClarityNotes: string;
-  recommendedMasteringPreset: "reel-punch" | "warm-friendly" | "raw";
+  recommendedMasteringPreset: VoiceMasteringPreset;
   speechRateWpm: number;
   rateCalibration?: number;
+  targetPitchHz?: number;
+  pitchCalibrationSemitones?: number;
+  spectralTilt?: "Warm/Deep" | "Balanced" | "Bright/Crisp";
   referenceTranscript: string;
   createdAt: number;
   isBuiltInPreset?: boolean;
@@ -88,6 +95,12 @@ export interface DialogueTurn {
   text: string;
 }
 
+export interface SpeechBlock {
+  id: string;
+  text: string;
+  style: string;
+}
+
 export interface MixerSettings {
   voiceItemId: string;
   musicItemId: string;
@@ -98,20 +111,30 @@ export interface MixerSettings {
   musicFadeOutSec: number;
   musicOffsetSec: number;
   loopMusic: boolean;
-  voiceMastering?: "reel-punch" | "warm-friendly" | "raw";
+  voiceMastering?: VoiceMasteringPreset;
 }
 
 export const STUDIO_VOICES: ReadonlyArray<{
   name: string;
   label: string;
   gender: VoiceGender;
+  languageCode: string;
   tone: string;
   bestFor: string;
 }> = [
   {
+    name: "en-us-fola",
+    label: "Fola (Flagship Studio)",
+    gender: "Female",
+    languageCode: "en-US",
+    tone: "Clear and friendly · Medium pitch",
+    bestFor: "AI Studio default natural Hinglish/English narration & clarity",
+  },
+  {
     name: "en-in-commercial-1",
     label: "Desi Creator (en-IN)",
     gender: "Male",
+    languageCode: "en-IN",
     tone: "23yo Indian Hinglish Influencer · Enthusiastic & fun",
     bestFor: "Viral Hinglish Reels, high-energy buddy sarcasm",
   },
@@ -119,6 +142,7 @@ export const STUDIO_VOICES: ReadonlyArray<{
     name: "en-in-commercial-2",
     label: "Desi Youth Female (en-IN)",
     gender: "Female",
+    languageCode: "en-IN",
     tone: "24yo Indian Hinglish Influencer · Bright & youthful",
     bestFor: "Upbeat Hinglish Reels, playful shararat & hooks",
   },
@@ -126,6 +150,7 @@ export const STUDIO_VOICES: ReadonlyArray<{
     name: "en-in-commercial-3",
     label: "Confident Creator Female (en-IN)",
     gender: "Female",
+    languageCode: "en-IN",
     tone: "22yo Indian Hinglish Influencer · Clear & sharp",
     bestFor: "Explainers, sharp contrast points & punchlines",
   },
@@ -133,6 +158,7 @@ export const STUDIO_VOICES: ReadonlyArray<{
     name: "hi-in-podcaster-8",
     label: "Delhi Host (hi-IN)",
     gender: "Male",
+    languageCode: "hi-IN",
     tone: "Delhi Hindi/Urdu Radio Host · Engaging & fun",
     bestFor: "Storytelling, friendly roast & dramatic timing",
   },
@@ -140,13 +166,15 @@ export const STUDIO_VOICES: ReadonlyArray<{
     name: "Puck",
     label: "Puck (Studio)",
     gender: "Male",
-    tone: "Bright, energetic tenor",
+    languageCode: "en-US",
+    tone: "Upbeat, energetic tenor",
     bestFor: "Reel King hooks, friendly sarcasm, high energy",
   },
   {
     name: "Fenrir",
     label: "Fenrir (Studio)",
     gender: "Male",
+    languageCode: "en-US",
     tone: "Textured, commanding mid-low",
     bestFor: "Punchy storytelling, dramatic comic timing",
   },
@@ -154,6 +182,7 @@ export const STUDIO_VOICES: ReadonlyArray<{
     name: "Charon",
     label: "Charon (Studio)",
     gender: "Male",
+    languageCode: "en-US",
     tone: "Deep, open-throat baritone",
     bestFor: "Bold authority, sustained chest pressure",
   },
@@ -161,15 +190,49 @@ export const STUDIO_VOICES: ReadonlyArray<{
     name: "Kore",
     label: "Kore (Studio)",
     gender: "Female",
-    tone: "Warm, ultra-clear alto",
+    languageCode: "en-US",
+    tone: "Firm, ultra-clear alto",
     bestFor: "Reel Queen Hinglish hooks, clean diction, friendly host",
   },
   {
     name: "Zephyr",
     label: "Zephyr (Studio)",
     gender: "Female",
+    languageCode: "en-US",
     tone: "Bright, playful conversational light",
     bestFor: "Witty banter, fast Hinglish storytelling & shararat",
+  },
+  {
+    name: "Aoede",
+    label: "Aoede (Studio)",
+    gender: "Female",
+    languageCode: "en-US",
+    tone: "Breezy, light & relaxed · Medium pitch",
+    bestFor: "Lifestyle vlogs, conversational scripts",
+  },
+  {
+    name: "Achird",
+    label: "Achird (Studio)",
+    gender: "Male",
+    languageCode: "en-US",
+    tone: "Friendly, approachable & warm · Lower-mid",
+    bestFor: "Casual walkthroughs, tutorials & friendly vlogs",
+  },
+  {
+    name: "Despina",
+    label: "Despina (Studio)",
+    gender: "Female",
+    languageCode: "en-US",
+    tone: "Smooth, mellow & polished",
+    bestFor: "Ads, explainers & calm narration",
+  },
+  {
+    name: "Orus",
+    label: "Orus (Studio)",
+    gender: "Male",
+    languageCode: "en-US",
+    tone: "Firm, serious & direct",
+    bestFor: "News briefs, authority readouts & trailers",
   },
 ];
 
