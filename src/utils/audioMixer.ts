@@ -132,6 +132,44 @@ export function extractWaveformPeaks(buffer: AudioBuffer, bars = 72): number[] {
   return peaks.map((p) => Math.max(0.08, p / maxPeak));
 }
 
+export interface WaveformEnvelope {
+  peaks: number[];
+  rms: number[];
+  speechActive: boolean[];
+}
+
+export function extractWaveformEnvelope(buffer: AudioBuffer, bars = 180): WaveformEnvelope {
+  const channel = buffer.getChannelData(0);
+  const blockSize = Math.max(1, Math.floor(channel.length / bars));
+  const rawPeaks: number[] = [];
+  const rawRms: number[] = [];
+  let maxPeak = 0.001;
+
+  for (let i = 0; i < bars; i++) {
+    const start = i * blockSize;
+    const end = Math.min(channel.length, start + blockSize);
+    let peak = 0;
+    let sumSq = 0;
+    const count = Math.max(1, end - start);
+    for (let j = start; j < end; j++) {
+      const s = channel[j];
+      const abs = Math.abs(s);
+      if (abs > peak) peak = abs;
+      sumSq += s * s;
+    }
+    const rmsVal = Math.sqrt(sumSq / count);
+    if (peak > maxPeak) maxPeak = peak;
+    rawPeaks.push(peak);
+    rawRms.push(rmsVal);
+  }
+
+  return {
+    peaks: rawPeaks.map((p) => Math.max(0.04, p / maxPeak)),
+    rms: rawRms.map((r) => Math.max(0.02, r / maxPeak)),
+    speechActive: rawRms.map((r) => r > 0.018),
+  };
+}
+
 export function encodeWavFromAudioBuffer(buffer: AudioBuffer): Blob {
   const numChannels = Math.min(2, buffer.numberOfChannels);
   const sampleRate = buffer.sampleRate;

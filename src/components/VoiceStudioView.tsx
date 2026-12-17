@@ -15,6 +15,7 @@ import {
 } from "../utils/audioMixer";
 import { fileToBase64, formatDuration, getAudioDataUrl, stripDataUrlPrefix } from "../utils/audioStorage";
 import { safeFetchJson } from "../utils/apiClient";
+import { CanvasWaveform } from "./CanvasWaveform";
 import { WaveformPlayer } from "./WaveformPlayer";
 
 interface VoiceStudioViewProps {
@@ -102,6 +103,7 @@ export function VoiceStudioView({
     voiceProfiles[0]?.id || HINGLISH_REEL_PRESETS[0].id
   );
   const [refFileName, setRefFileName] = useState<string>("");
+  const [refSourceDataUrl, setRefSourceDataUrl] = useState<string>("");
   const [isAnalyzingStyle, setIsAnalyzingStyle] = useState(false);
   const [cloneScript, setCloneScript] = useState<string>(
     "Bhai, ek second ruko... Kya aapko pata hai ki aapki reel ki opening hook hi decide karti hai ki viewer rukega ya scroll karega? Aaj hum isko bilkul pro level par le jaayenge, aur result dekh ke aap khud bologe — yeh toh next level hai!"
@@ -362,6 +364,9 @@ export function VoiceStudioView({
     setError("");
     setCloneBanner("");
     setRefFileName(fileName);
+    if (opts?.dataUrl) {
+      setRefSourceDataUrl(opts.dataUrl);
+    }
 
     try {
       const sourceDataUrl =
@@ -664,6 +669,7 @@ export function VoiceStudioView({
 
   const handleSelectLibraryAudioChange = (newId: string) => {
     stopLibraryPreview();
+    setRefSourceDataUrl("");
     setSelectedLibraryAudioId(newId);
     setError("");
     const item = libraryAudioItems.find((i) => i.id === newId);
@@ -1320,6 +1326,27 @@ export function VoiceStudioView({
                     </div>
                   </div>
                 </div>
+              )}
+
+              {(refSourceDataUrl || selectedLibraryAudioId) && (
+                <CanvasWaveform
+                  audioDataUrl={refSourceDataUrl || undefined}
+                  libraryItemId={!refSourceDataUrl ? selectedLibraryAudioId : undefined}
+                  title={
+                    refSourceDataUrl
+                      ? refFileName || "Loaded Reference Audio"
+                      : libraryAudioItems.find((i) => i.id === selectedLibraryAudioId)?.title ||
+                        "Loaded Library Track"
+                  }
+                  subtitle={
+                    refSourceDataUrl
+                      ? "Reference Style Source · Click or drag to inspect waveform"
+                      : "Project Library Track · Click or drag to scrub"
+                  }
+                  accentColor="orange"
+                  height={62}
+                  bars={160}
+                />
               )}
 
               {voiceProfiles.length > 0 && (

@@ -4,9 +4,11 @@ import {
   convertAudioDataUrlToMp3,
   dataUrlToObjectUrl,
   decodeAudioDataUrl,
-  extractWaveformPeaks,
+  extractWaveformEnvelope,
+  type WaveformEnvelope,
 } from "../utils/audioMixer";
 import { formatDuration } from "../utils/audioStorage";
+import { CanvasWaveform } from "./CanvasWaveform";
 
 interface WaveformPlayerProps {
   audioDataUrl: string;
@@ -39,9 +41,7 @@ export function WaveformPlayer({
   const [duration, setDuration] = useState(0);
   const [isEncodingMp3, setIsEncodingMp3] = useState(false);
   const [encodeError, setEncodeError] = useState("");
-  const [peaks, setPeaks] = useState<number[]>(() =>
-    Array.from({ length: 56 }, (_, i) => 0.25 + 0.45 * Math.abs(Math.sin(i * 0.45)))
-  );
+  const [envelope, setEnvelope] = useState<WaveformEnvelope | null>(null);
 
   const updatePlayingState = (next: boolean) => {
     setIsPlaying(next);
@@ -82,7 +82,7 @@ export function WaveformPlayer({
       .then((buf) => {
         if (cancelled) return;
         setDuration(buf.duration);
-        setPeaks(extractWaveformPeaks(buf, compact ? 44 : 64));
+        setEnvelope(extractWaveformEnvelope(buf, compact ? 110 : 180));
       })
       .catch(() => {
         // Fallback duration handled by HTMLAudioElement onLoadedMetadata
@@ -96,6 +96,20 @@ export function WaveformPlayer({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [audioDataUrl, compact]);
+
+  // Smooth 60fps canvas playhead sync during playback
+  useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+    const tick = () => {
+      if (audioRef.current) {
+        setCurrentTime(audioRef.current.currentTime);
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying]);
 
   useEffect(() => {
     if (
@@ -146,12 +160,12 @@ export function WaveformPlayer({
     }
   };
 
-  const handleSeek = (index: number) => {
+  const handleSeekTime = (targetSec: number) => {
     const audio = audioRef.current;
     if (!audio || !duration) return;
-    const target = (index / peaks.length) * duration;
-    audio.currentTime = target;
-    setCurrentTime(target);
+    const clamped = Math.min(Math.max(0, targetSec), duration);
+    audio.currentTime = clamped;
+    setCurrentTime(clamped);
   };
 
   const baseName = downloadName.replace(/\.(wav|mp3|webm|m4a|ogg)$/i, "") || "sonance-audio";
@@ -182,10 +196,8 @@ export function WaveformPlayer({
     }
   };
 
-  const progress = duration > 0 ? currentTime / duration : 0;
-
   return (
-    <div className="border border-zinc-200 bg-white rounded-xl p-4">
+    <div className="border border-zinc-200 bg-white rounded-xl p-4 space-y-3">
       <audio
         ref={audioRef}
         src={playbackUrl || undefined}
@@ -214,7 +226,7 @@ export function WaveformPlayer({
         }}
       />
 
-      <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <div className="text-sm font-semibold text-zinc-950 truncate">{title}</div>
           {meta && <div className="text-xs text-zinc-500 mt-0.5 truncate">{meta}</div>}
@@ -250,7 +262,7 @@ export function WaveformPlayer({
           type="button"
           onClick={togglePlay}
           aria-label={isPlaying ? "Pause audio" : "Play audio"}
-          className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+          className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-600 ${
             accentColor === "orange"
               ? "bg-orange-600 text-white hover:bg-orange-700"
               : "bg-zinc-950 text-white hover:bg-zinc-800"
@@ -259,40 +271,26 @@ export function WaveformPlayer({
           {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
         </button>
 
-        <div
-          className="flex-1 flex items-center gap-[3px] h-11 cursor-pointer select-none"
-          role="slider"
-          aria-label="Audio playback progress"
-          aria-valuemin={0}
-          aria-valuemax={Math.round(duration)}
-          aria-valuenow={Math.round(currentTime)}
-        >
-          {peaks.map((peak, idx) => {
-            const barRatio = idx / peaks.length;
-            const active = barRatio <= progress;
-            return (
-              <button
-                key={idx}
-                type="button"
-                onClick={() => handleSeek(idx)}
-                aria-label={`Seek to ${Math.round(barRatio * 100)}%`}
-                className="flex-1 h-full flex items-center justify-center group focus:outline-none"
-              >
-                <span
-                  style={{ height: `${Math.max(14, Math.round(peak * 100))}%` }}
-                  className={`w-full rounded-xs transition-colors ${
-                    active
-                      ? accentColor === "orange"
-                        ? "bg-orange-600"
-                        : "bg-zinc-950"
-                      : "bg-zinc-200 group-hover:bg-zinc-400"
-                  }`}
-                />
-              </button>
-            );
-          })}
+        <div className="flex-1 min-w-0">
+          <CanvasWaveform
+            controlled={{
+              duration,
+              currentTime,
+              isPlaying,
+              onSeek: handleSeekTime,
+              onTogglePlay: togglePlay,
+              envelope,
+            }}
+            accentColor={accentColor}
+            height={compact ? 48 : 64}
+            bars={compact ? 110 : 180}
+            showTransport={false}
+            showZoom={!compact}
+            bare
+          />
         </div>
       </div>
+
       {encodeError && (
         <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-1.5 mt-2">
           {encodeError}

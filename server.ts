@@ -3,7 +3,7 @@ import dotenv from "dotenv";
 import path from "path";
 import fs from "fs";
 import crypto from "crypto";
-import { fileURLToPath } from "url";
+import { fileURLToPath, pathToFileURL } from "url";
 import {
   GoogleGenAI,
   Modality,
@@ -781,8 +781,27 @@ async function computeMultimodalEmbedding(
   }
 }
 
-async function startServer() {
+export function createApiApp(): express.Express {
   const app = express();
+
+  // Normalize Netlify Function paths (e.g. /.netlify/functions/api/...) and enable CORS for cross-origin static hosts (GitHub Pages)
+  app.use((req, res, next) => {
+    if (req.url.startsWith("/.netlify/functions/api")) {
+      const stripped = req.url.replace(/^\/\.netlify\/functions\/api/, "") || "/";
+      req.url = stripped.startsWith("/api") ? stripped : `/api${stripped.startsWith("/") ? "" : "/"}${stripped}`;
+    }
+    if (req.path.startsWith("/api/") || req.path === "/api") {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+      if (req.method === "OPTIONS") {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
+
   app.use(express.json({ limit: "60mb" }));
 
   app.get("/api/health", (_req, res) => {
@@ -2386,6 +2405,12 @@ LAYER B — FOREGROUND VOICE / SPEECH (if speech is present):
     }
   );
 
+  return app;
+}
+
+export async function startServer() {
+  const app = createApiApp();
+
   if (process.env.NODE_ENV !== "production") {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
@@ -2408,4 +2433,22 @@ LAYER B — FOREGROUND VOICE / SPEECH (if speech is present):
   });
 }
 
-startServer();
+const isEntryModule = (() => {
+  try {
+    if (!process.argv[1]) return false;
+    return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+})();
+
+const isServerless = Boolean(
+  process.env.NETLIFY ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME ||
+    process.env.LAMBDA_TASK_ROOT ||
+    (globalThis as { __SONANCE_SERVERLESS__?: boolean }).__SONANCE_SERVERLESS__
+);
+
+if (isEntryModule && !isServerless) {
+  void startServer();
+}

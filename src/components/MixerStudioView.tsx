@@ -4,6 +4,7 @@ import type { LibraryItem, MixerSettings } from "../types/studio";
 import { decodeAudioDataUrl, masterVoiceWav, renderCombinedMixWav } from "../utils/audioMixer";
 import { generateLocalUnderscoreWav, LOCAL_SYNTH_PRESETS, type LocalSynthStyle } from "../utils/audioSynth";
 import { fileToBase64, formatDuration, getAudioDataUrl } from "../utils/audioStorage";
+import { CanvasWaveform, DualTrackMixerCanvas } from "./CanvasWaveform";
 import { WaveformPlayer } from "./WaveformPlayer";
 
 interface MixerStudioViewProps {
@@ -28,6 +29,10 @@ export function MixerStudioView({
   const voiceUploadRef = useRef<HTMLInputElement | null>(null);
   const musicUploadRef = useRef<HTMLInputElement | null>(null);
   const previewCtxRef = useRef<AudioContext | null>(null);
+  const previewSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const previewBufferRef = useRef<AudioBuffer | null>(null);
+  const previewStartOffsetRef = useRef<number>(0);
+  const previewCtxStartRef = useRef<number>(0);
 
   const playableItems = library.filter((i) => i.hasAudio);
   const voiceCandidates = playableItems.filter(
@@ -41,6 +46,7 @@ export function MixerStudioView({
   const [isCreatingBg, setIsCreatingBg] = useState(false);
   const [isRendering, setIsRendering] = useState(false);
   const [isPreviewing, setIsPreviewing] = useState(false);
+  const [previewTimeSec, setPreviewTimeSec] = useState(0);
   const [error, setError] = useState("");
   const [mixedUrl, setMixedUrl] = useState("");
   const [mixedDuration, setMixedDuration] = useState(0);
@@ -77,7 +83,31 @@ export function MixerStudioView({
   }, [library.length]);
 
   useEffect(() => {
+    if (!isPreviewing) return;
+    let rafId = 0;
+    const tick = () => {
+      const ctx = previewCtxRef.current;
+      if (ctx) {
+        const elapsed = Math.max(0, ctx.currentTime - previewCtxStartRef.current);
+        const dur = previewBufferRef.current?.duration || 999;
+        setPreviewTimeSec(Math.min(dur, previewStartOffsetRef.current + elapsed));
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPreviewing]);
+
+  useEffect(() => {
     return () => {
+      if (previewSourceRef.current) {
+        try {
+          previewSourceRef.current.stop();
+        } catch {
+          // ignore
+        }
+        previewSourceRef.current = null;
+      }
       if (previewCtxRef.current) {
         void previewCtxRef.current.close();
         previewCtxRef.current = null;
@@ -162,15 +192,55 @@ export function MixerStudioView({
   };
 
   const stopLivePreview = () => {
+    if (previewSourceRef.current) {
+      previewSourceRef.current.onended = null;
+      try {
+        previewSourceRef.current.stop();
+      } catch {
+        // ignore
+      }
+      previewSourceRef.current = null;
+    }
     if (previewCtxRef.current) {
       void previewCtxRef.current.close();
       previewCtxRef.current = null;
     }
+    previewBufferRef.current = null;
     setIsPreviewing(false);
   };
 
-  const handleToggleLivePreview = async () => {
-    if (isPreviewing) {
+  const startBufferPreviewFrom = (ctx: AudioContext, buf: AudioBuffer, offsetSec: number) => {
+    if (previewSourceRef.current) {
+      previewSourceRef.current.onended = null;
+      try {
+        previewSourceRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    const clampedOffset = Math.min(Math.max(0, offsetSec), Math.max(0, buf.duration - 0.05));
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    previewSourceRef.current = src;
+    previewStartOffsetRef.current = clampedOffset;
+    previewCtxStartRef.current = ctx.currentTime;
+    src.onended = () => {
+      setIsPreviewing(false);
+      setPreviewTimeSec(0);
+      previewSourceRef.current = null;
+      if (previewCtxRef.current === ctx) {
+        void ctx.close();
+        previewCtxRef.current = null;
+      }
+    };
+    setPreviewTimeSec(clampedOffset);
+    setIsPreviewing(true);
+    src.start(0, clampedOffset);
+  };
+
+  const handleToggleLivePreview = async (startAtSec?: number) => {
+    if (isPreviewing && startAtSec === undefined) {
       stopLivePreview();
       return;
     }
@@ -205,6 +275,9 @@ export function MixerStudioView({
         loopMusic: settings.loopMusic,
       });
 
+      if (previewCtxRef.current) {
+        void previewCtxRef.current.close();
+      }
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -212,21 +285,18 @@ export function MixerStudioView({
       previewCtxRef.current = ctx;
       const arr = await rendered.blob.arrayBuffer();
       const buf = await ctx.decodeAudioData(arr);
-      const src = ctx.createBufferSource();
-      src.buffer = buf;
-      src.connect(ctx.destination);
-      src.onended = () => {
-        setIsPreviewing(false);
-        if (previewCtxRef.current === ctx) {
-          void ctx.close();
-          previewCtxRef.current = null;
-        }
-      };
-      setIsPreviewing(true);
-      src.start(0);
+      previewBufferRef.current = buf;
+      startBufferPreviewFrom(ctx, buf, startAtSec ?? previewTimeSec ?? 0);
     } catch (err) {
       stopLivePreview();
       setError(err instanceof Error ? err.message : "Could not preview mix.");
+    }
+  };
+
+  const handleSeekMultiTrackTimeline = (nextSec: number) => {
+    setPreviewTimeSec(nextSec);
+    if (isPreviewing && previewCtxRef.current && previewBufferRef.current) {
+      startBufferPreviewFrom(previewCtxRef.current, previewBufferRef.current, nextSec);
     }
   };
 
@@ -314,7 +384,7 @@ export function MixerStudioView({
           <button
             type="button"
             disabled={!settings.voiceItemId && !settings.musicItemId}
-            onClick={handleToggleLivePreview}
+            onClick={() => void handleToggleLivePreview()}
             className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
               isPreviewing
                 ? "bg-orange-600 text-white border-orange-600 hover:bg-orange-700"
@@ -429,6 +499,18 @@ export function MixerStudioView({
                 </select>
               </div>
             </div>
+
+            {selectedVoice && (
+              <CanvasWaveform
+                libraryItemId={selectedVoice.id}
+                title={selectedVoice.title}
+                subtitle={`Track 01 · ${selectedVoice.kind} · ${formatDuration(selectedVoice.durationSec)}`}
+                accentColor="dark"
+                gainScale={settings.voiceGain}
+                height={62}
+                bars={160}
+              />
+            )}
 
             {selectedVoice && (
               <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -645,8 +727,60 @@ export function MixerStudioView({
                 </button>
               </div>
             </div>
+            {selectedMusic && (
+              <div className="space-y-1.5">
+                <CanvasWaveform
+                  libraryItemId={selectedMusic.id}
+                  title={selectedMusic.title}
+                  subtitle={`Track 02 · ${selectedMusic.bpm ? `${selectedMusic.bpm} BPM · ` : ""}${formatDuration(selectedMusic.durationSec)}`}
+                  accentColor="orange"
+                  gainScale={settings.musicGain}
+                  fadeInSec={settings.musicFadeInSec}
+                  fadeOutSec={settings.musicFadeOutSec}
+                  offsetSec={settings.musicOffsetSec}
+                  onOffsetChange={(nextSec) =>
+                    onUpdateSettings({ ...settings, musicOffsetSec: nextSec })
+                  }
+                  height={62}
+                  bars={160}
+                />
+                {settings.musicOffsetSec > 0 && (
+                  <div className="flex items-center justify-between text-[11px] text-zinc-600 px-1">
+                    <span className="font-mono tabular-nums">
+                      Track 02 Start Offset: {settings.musicOffsetSec.toFixed(1)}s
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onUpdateSettings({ ...settings, musicOffsetSec: 0 })}
+                      className="text-orange-600 hover:text-orange-700 font-medium cursor-pointer"
+                    >
+                      Reset Offset
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
+
+        {(selectedVoice || selectedMusic) && (
+          <DualTrackMixerCanvas
+            voiceItemId={settings.voiceItemId}
+            musicItemId={settings.musicItemId}
+            voiceTitle={selectedVoice?.title}
+            musicTitle={selectedMusic?.title}
+            voiceGain={settings.voiceGain}
+            musicGain={settings.musicGain}
+            duckingDb={settings.duckingDb}
+            musicFadeInSec={settings.musicFadeInSec}
+            musicFadeOutSec={settings.musicFadeOutSec}
+            musicOffsetSec={settings.musicOffsetSec}
+            loopMusic={settings.loopMusic}
+            isPreviewing={isPreviewing}
+            previewTimeSec={previewTimeSec}
+            onSeekPreview={handleSeekMultiTrackTimeline}
+          />
+        )}
 
         {error && (
           <div className="border border-red-200 bg-red-50 text-red-800 rounded-xl px-4 py-3 text-sm">
