@@ -5,6 +5,7 @@
 
 [functions]
   node_bundler = "esbuild"
+  external_node_modules = ["vite"]
   included_files = ["server.ts"]
 
 [[redirects]]

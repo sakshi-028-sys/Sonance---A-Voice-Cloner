@@ -14,8 +14,46 @@ import {
 
 dotenv.config();
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+function isServerlessRuntime(): boolean {
+  return Boolean(
+    process.env.NETLIFY ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME ||
+      process.env.LAMBDA_TASK_ROOT ||
+      (globalThis as { __SONANCE_SERVERLESS__?: boolean }).__SONANCE_SERVERLESS__
+  );
+}
+
+function getResolvedDirname(): string {
+  if (typeof __dirname === "string" && __dirname.length > 0) {
+    return __dirname;
+  }
+  try {
+    if (typeof import.meta !== "undefined" && import.meta.url) {
+      return path.dirname(fileURLToPath(import.meta.url));
+    }
+  } catch {
+    // ignore in non-ESM runtimes
+  }
+  return process.cwd();
+}
+
+async function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  timeoutMessage: string
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(timeoutMessage)), Math.max(1000, ms));
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
 
@@ -42,15 +80,17 @@ function getTtsAiClient(): GoogleGenAI {
   });
 }
 
-const liveAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: "v1beta",
-  httpOptions: {
-    headers: {
-      "User-Agent": "aistudio-build",
+function getLiveAiClient(): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey: process.env.GEMINI_API_KEY,
+    apiVersion: "v1beta",
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build",
+      },
     },
-  },
-});
+  });
+}
 
 function normalizeVector(vec: number[]): number[] {
   let norm = 0;
@@ -178,7 +218,7 @@ async function getVoiceRegistry(): Promise<CatalogVoice[]> {
     const seen = new Set<string>();
     let token: string | undefined = undefined;
     for (let page = 0; page < 4; page++) {
-      const resp = await liveAi.voices.list({
+      const resp = await getLiveAiClient().voices.list({
         type: ["prebuilt"],
         language_code: ["en-IN", "hi-IN", "en-US", "en-GB"],
         page_size: 200,
@@ -374,41 +414,48 @@ async function synthesizeViaLiveAudio(
     rejectTurn = reject;
   });
 
-  const session = await liveAi.live.connect({
-    model: "gemini-4-live",
-    config: {
-      responseModalities: [Modality.AUDIO],
-      speechConfig: {
-        voiceConfig: {
-          prebuiltVoiceConfig: { voiceName },
+  const connectTimeoutMs = isServerlessRuntime() ? 4200 : 12000;
+  const session = await withTimeout(
+    getLiveAiClient().live.connect({
+      model: "gemini-4-live",
+      config: {
+        responseModalities: [Modality.AUDIO],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName },
+          },
+        },
+        systemInstruction: `CRITICAL VOICEOVER BOOTH RULE: You are an automated voiceover narrator. Read ONLY the exact script text the user sends verbatim word-for-word. NEVER add greetings, intros, explanations, or phrases like "Sure" or "Okay". Do not translate or alter any Hindi or English words. Performance style: ${styleDirection || "Energetic Indian Hinglish Reel King voice with immediate word-1 hook pressure, dost-style friendly sarcasm, crisp pauses, and full-volume punchline."}`,
+      },
+      callbacks: {
+        onmessage: (message: LiveServerMessage) => {
+          for (const part of message.serverContent?.modelTurn?.parts ?? []) {
+            if (part.inlineData?.data) {
+              pcmChunks.push(Buffer.from(part.inlineData.data, "base64"));
+            }
+          }
+          if (message.serverContent?.turnComplete) {
+            resolveTurn();
+          }
+        },
+        onerror: (e: unknown) => {
+          const msg = e instanceof Error ? e.message : "Live voice stream failed.";
+          rejectTurn(new Error(msg));
         },
       },
-      systemInstruction: `CRITICAL VOICEOVER BOOTH RULE: You are an automated voiceover narrator. Read ONLY the exact script text the user sends verbatim word-for-word. NEVER add greetings, intros, explanations, or phrases like "Sure" or "Okay". Do not translate or alter any Hindi or English words. Performance style: ${styleDirection || "Energetic Indian Hinglish Reel King voice with immediate word-1 hook pressure, dost-style friendly sarcasm, crisp pauses, and full-volume punchline."}`,
-    },
-    callbacks: {
-      onmessage: (message: LiveServerMessage) => {
-        for (const part of message.serverContent?.modelTurn?.parts ?? []) {
-          if (part.inlineData?.data) {
-            pcmChunks.push(Buffer.from(part.inlineData.data, "base64"));
-          }
-        }
-        if (message.serverContent?.turnComplete) {
-          resolveTurn();
-        }
-      },
-      onerror: (e: unknown) => {
-        const msg = e instanceof Error ? e.message : "Live voice stream failed.";
-        rejectTurn(new Error(msg));
-      },
-    },
-  });
+    }),
+    connectTimeoutMs,
+    "Live voice stream connection timed out."
+  );
 
   try {
     session.sendClientContent({
       turns: [{ role: "user", parts: [{ text: cleanedText }] }],
       turnComplete: true,
     });
-    const timeoutMs = Math.min(45000, Math.max(15000, cleanedText.length * 90));
+    const timeoutMs = isServerlessRuntime()
+      ? Math.min(6800, Math.max(4500, cleanedText.length * 55))
+      : Math.min(45000, Math.max(15000, cleanedText.length * 90));
     await Promise.race([
       turnDone,
       new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
@@ -432,13 +479,14 @@ async function callWithRateLimitRetry<T>(
   fn: () => Promise<T>,
   maxRetries = 2
 ): Promise<T> {
+  const effectiveRetries = isServerlessRuntime() ? 0 : maxRetries;
   let lastError: unknown;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+  for (let attempt = 0; attempt <= effectiveRetries; attempt++) {
     try {
       return await fn();
     } catch (err) {
       lastError = err;
-      if (!isRateLimitError(err) || isDailyQuotaError(err) || attempt === maxRetries) {
+      if (!isRateLimitError(err) || isDailyQuotaError(err) || attempt === effectiveRetries) {
         throw err;
       }
       const suggested = extractRetryDelayMs(err);
@@ -549,6 +597,15 @@ function parseGeminiError(
         ? "The selected Lyria model endpoint was not found or is unavailable for this key. Switch to the unlimited Local Synth Engine or select a billing-enabled API key in Settings > Secrets."
         : rawMessage,
       requiresPaidKey: isPaidModel,
+    };
+  }
+
+  if (rawMessage.toLowerCase().includes("timed out")) {
+    return {
+      status: 504,
+      message:
+        "Voice synthesis timed out before the serverless function limit. Try a shorter script, switch TTS Engine to High-Quota Fast, or use Offline Script Rehearsal.",
+      requiresPaidKey: false,
     };
   }
 
@@ -805,7 +862,11 @@ export function createApiApp(): express.Express {
   app.use(express.json({ limit: "60mb" }));
 
   app.get("/api/health", (_req, res) => {
-    res.json({ ok: true });
+    res.json({
+      ok: true,
+      hasApiKey: Boolean(process.env.GEMINI_API_KEY),
+      runtime: isServerlessRuntime() ? "serverless" : "server",
+    });
   });
 
   app.get("/api/voices/catalog", async (req, res) => {
@@ -1159,8 +1220,12 @@ export function createApiApp(): express.Express {
         const chunks = splitScriptIntoChunks(text.trim(), 1800);
         const wavBuffers: Buffer[] = [];
 
-        const runSingleTts = (m: string, chunkText: string, targetVoice: string) =>
-          callWithRateLimitRetry(
+        const serverlessDeadline = Date.now() + 8200;
+        const remainingCallBudget = () =>
+          isServerlessRuntime() ? Math.max(1500, serverlessDeadline - Date.now()) : 45000;
+
+        const runSingleTts = (m: string, chunkText: string, targetVoice: string) => {
+          const callPromise = callWithRateLimitRetry(
             () =>
               ttsAi.models.generateContent({
                 model: m,
@@ -1186,15 +1251,32 @@ export function createApiApp(): express.Express {
               }),
             1
           );
+          if (!isServerlessRuntime()) return callPromise;
+          return withTimeout(
+            callPromise,
+            Math.min(5800, remainingCallBudget()),
+            `TTS engine ${m} timed out on serverless runtime.`
+          );
+        };
 
         for (let i = 0; i < chunks.length; i++) {
-          if (i > 0) await sleep(350);
+          if (i > 0) await sleep(isServerlessRuntime() ? 100 : 350);
           let chunkBuf: Buffer | null = null;
           let lastErr: unknown;
           for (const engine of engineOrder) {
+            if (isServerlessRuntime() && Date.now() >= serverlessDeadline - 700) {
+              break;
+            }
             try {
               if (engine === "gemini-4-live") {
-                chunkBuf = await synthesizeViaLiveAudio(chunks[i], voiceName, style);
+                const livePromise = synthesizeViaLiveAudio(chunks[i], voiceName, style);
+                chunkBuf = isServerlessRuntime()
+                  ? await withTimeout(
+                      livePromise,
+                      Math.min(6200, remainingCallBudget()),
+                      "Live TTS timed out on serverless runtime."
+                    )
+                  : await livePromise;
                 modelUsed = engine;
                 break;
               }
@@ -1788,6 +1870,9 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
       ];
 
       let modelUsed: string = engineOrder[0];
+      const cloneServerlessDeadline = Date.now() + 8200;
+      const remainingCloneBudget = () =>
+        isServerlessRuntime() ? Math.max(1500, cloneServerlessDeadline - Date.now()) : 45000;
 
       const synthesizeChunk = async (chunkText: string): Promise<Buffer> => {
         const directedParts = buildHinglishReelParts(chunkText, {
@@ -1796,8 +1881,8 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
           punchlineStyle,
         });
 
-        const callTts = (m: string, targetVoice: string) =>
-          callWithRateLimitRetry(
+        const callTts = (m: string, targetVoice: string) => {
+          const callPromise = callWithRateLimitRetry(
             () =>
               ttsAi.models.generateContent({
                 model: m,
@@ -1818,12 +1903,29 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
               }),
             1
           );
+          if (!isServerlessRuntime()) return callPromise;
+          return withTimeout(
+            callPromise,
+            Math.min(5800, remainingCloneBudget()),
+            `Voice synthesis engine ${m} timed out on serverless runtime.`
+          );
+        };
 
         let lastErr: unknown;
         for (const engine of engineOrder) {
+          if (isServerlessRuntime() && Date.now() >= cloneServerlessDeadline - 700) {
+            break;
+          }
           try {
             if (engine === "gemini-4-live") {
-              const wav = await synthesizeViaLiveAudio(chunkText, voiceName, unifiedLiveDirection);
+              const livePromise = synthesizeViaLiveAudio(chunkText, voiceName, unifiedLiveDirection);
+              const wav = isServerlessRuntime()
+                ? await withTimeout(
+                    livePromise,
+                    Math.min(6200, remainingCloneBudget()),
+                    "Live voice synthesis timed out on serverless runtime."
+                  )
+                : await livePromise;
               modelUsed = engine;
               return wav;
             }
@@ -1844,7 +1946,10 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
             }
             // If a specific voice ID is unsupported by one engine, fallback to standard studio twin on the same engine
             const msg = err instanceof Error ? err.message.toLowerCase() : "";
-            if (msg.includes("invalid") || msg.includes("voice") || msg.includes("not found")) {
+            if (
+              !msg.includes("timed out") &&
+              (msg.includes("invalid") || msg.includes("voice") || msg.includes("not found"))
+            ) {
               const safeFallbackVoice = /female|k|zephyr|commercial-2|commercial-3|commercial-5|commercial-10|commercial-11/i.test(
                 voiceName
               )
@@ -1852,7 +1957,14 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
                 : "Puck";
               try {
                 if (engine === "gemini-4-live") {
-                  const wav = await synthesizeViaLiveAudio(chunkText, safeFallbackVoice, unifiedLiveDirection);
+                  const liveFbPromise = synthesizeViaLiveAudio(chunkText, safeFallbackVoice, unifiedLiveDirection);
+                  const wav = isServerlessRuntime()
+                    ? await withTimeout(
+                        liveFbPromise,
+                        Math.min(5200, remainingCloneBudget()),
+                        "Live voice synthesis timed out on serverless runtime."
+                      )
+                    : await liveFbPromise;
                   modelUsed = engine;
                   return wav;
                 }
@@ -1873,7 +1985,7 @@ ${hintSummary ? `Measured Acoustic & Media Context: ${hintSummary}\n` : ""}1. Sp
 
       const wavBuffers: Buffer[] = [];
       for (let i = 0; i < chunks.length; i++) {
-        if (i > 0) await sleep(350);
+        if (i > 0) await sleep(isServerlessRuntime() ? 100 : 350);
         wavBuffers.push(await synthesizeChunk(chunks[i]));
       }
 
@@ -2412,14 +2524,15 @@ export async function startServer() {
   const app = createApiApp();
 
   if (process.env.NODE_ENV !== "production") {
-    const { createServer: createViteServer } = await import("vite");
+    const viteModule = "vite";
+    const { createServer: createViteServer } = await import(/* @vite-ignore */ viteModule);
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, "dist");
+    const distPath = path.resolve(getResolvedDirname(), "dist");
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
       app.get("*", (_req, res) => {
@@ -2435,20 +2548,18 @@ export async function startServer() {
 
 const isEntryModule = (() => {
   try {
-    if (!process.argv[1]) return false;
-    return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+    if (isServerlessRuntime() || !process.argv[1]) return false;
+    if (typeof require !== "undefined" && typeof module !== "undefined" && require.main === module) {
+      return true;
+    }
+    const metaUrl = typeof import.meta !== "undefined" ? import.meta.url : undefined;
+    if (!metaUrl) return false;
+    return metaUrl === pathToFileURL(fs.realpathSync(process.argv[1])).href;
   } catch {
     return false;
   }
 })();
 
-const isServerless = Boolean(
-  process.env.NETLIFY ||
-    process.env.AWS_LAMBDA_FUNCTION_NAME ||
-    process.env.LAMBDA_TASK_ROOT ||
-    (globalThis as { __SONANCE_SERVERLESS__?: boolean }).__SONANCE_SERVERLESS__
-);
-
-if (isEntryModule && !isServerless) {
+if (isEntryModule && !isServerlessRuntime()) {
   void startServer();
 }

@@ -88,9 +88,19 @@ export async function safeFetchJson<T = Record<string, unknown>>(
   }
 
   if (!res.ok) {
-    const errObj = data as { error?: string; message?: string; requiresPaidKey?: boolean };
+    const errObj = data as {
+      error?: string;
+      errorMessage?: string;
+      message?: string;
+      requiresPaidKey?: boolean;
+    };
+    const extracted = errObj?.error || errObj?.errorMessage || errObj?.message;
+    const fallbackMsg =
+      res.status === 502 || res.status === 504
+        ? `Live API function timed out or crashed (HTTP ${res.status}). Retry with a shorter script or High-Quota Fast mode, or check GEMINI_API_KEY in Netlify environment variables.`
+        : `Request failed with HTTP ${res.status}.`;
     throw new ApiResponseError(
-      errObj?.error || errObj?.message || `Request failed with HTTP ${res.status}.`,
+      extracted || fallbackMsg,
       res.status,
       Boolean(errObj?.requiresPaidKey)
     );
