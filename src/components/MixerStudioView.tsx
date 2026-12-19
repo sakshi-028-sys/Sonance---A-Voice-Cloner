@@ -1,6 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { Layers, Mic, Music, Play, Search, Sliders, Square, Upload, Volume2 } from "lucide-react";
-import type { LibraryItem, MixerSettings, VoiceMasteringPreset } from "../types/studio";
+import {
+  inferTrackRole,
+  type LibraryItem,
+  type MixerSettings,
+  type TrackRole,
+  type VoiceMasteringPreset,
+} from "../types/studio";
 import { decodeAudioDataUrl, masterVoiceWav, renderCombinedMixWav } from "../utils/audioMixer";
 import { generateLocalUnderscoreWav, LOCAL_SYNTH_PRESETS, type LocalSynthStyle } from "../utils/audioSynth";
 import { fileToBase64, formatDuration, getAudioDataUrl } from "../utils/audioStorage";
@@ -15,6 +21,14 @@ interface MixerStudioViewProps {
   onUseInVoiceStudio: (item: LibraryItem, audioDataUrl?: string) => void;
   onSendToMusic: (prompt: string, bpm?: number, autoGenerate?: boolean) => void;
   onSearchWithItem: (item: LibraryItem, audioDataUrl: string) => void;
+}
+
+function getTrackRoleLabel(role: TrackRole): string {
+  if (role === "voice") return "Voice";
+  if (role === "music") return "Music Bed";
+  if (role === "music-mix") return "Music Mix Only";
+  if (role === "sfx") return "SFX";
+  return "Voice + Music Master";
 }
 
 export function MixerStudioView({
@@ -35,12 +49,14 @@ export function MixerStudioView({
   const previewCtxStartRef = useRef<number>(0);
 
   const playableItems = library.filter((i) => i.hasAudio);
-  const voiceCandidates = playableItems.filter(
-    (i) => i.kind === "voice" || i.kind === "uploaded" || i.kind === "mix"
-  );
-  const musicCandidates = playableItems.filter(
-    (i) => i.kind === "music" || i.kind === "uploaded" || i.kind === "mix"
-  );
+  const voiceCandidates = playableItems.filter((i) => {
+    const role = inferTrackRole(i);
+    return role === "voice" || role === "voice-music-master";
+  });
+  const musicCandidates = playableItems.filter((i) => {
+    const role = inferTrackRole(i);
+    return role === "music" || role === "music-mix" || role === "sfx" || i.kind === "uploaded";
+  });
 
   const [quickBgStyle, setQuickBgStyle] = useState<LocalSynthStyle>("reel-groove");
   const [isCreatingBg, setIsCreatingBg] = useState(false);
@@ -52,19 +68,30 @@ export function MixerStudioView({
   const [mixedDuration, setMixedDuration] = useState(0);
   const [mixedItem, setMixedItem] = useState<LibraryItem | null>(null);
 
-  // Auto-select available voice & music tracks in a single clean update (avoid stale closure)
+  // Auto-select valid voice & music tracks in a single clean update; never assign music-only items to Track 01
   useEffect(() => {
     let nextVoiceId = settings.voiceItemId;
     let nextMusicId = settings.musicItemId;
     let changed = false;
 
-    if (!nextVoiceId && voiceCandidates.length > 0) {
-      nextVoiceId = voiceCandidates[0].id;
+    if (nextVoiceId && !voiceCandidates.some((v) => v.id === nextVoiceId)) {
+      nextVoiceId = "";
       changed = true;
+    }
+    if (nextMusicId && !musicCandidates.some((m) => m.id === nextMusicId)) {
+      nextMusicId = "";
+      changed = true;
+    }
+    if (!nextVoiceId && voiceCandidates.length > 0) {
+      const pureVoice = voiceCandidates.find((v) => inferTrackRole(v) === "voice");
+      if (pureVoice) {
+        nextVoiceId = pureVoice.id;
+        changed = true;
+      }
     }
     if (!nextMusicId && musicCandidates.length > 0) {
       const preferred =
-        musicCandidates.find((m) => m.kind === "music" && m.id !== nextVoiceId) ||
+        musicCandidates.find((m) => inferTrackRole(m) === "music" && m.id !== nextVoiceId) ||
         musicCandidates.find((m) => m.id !== nextVoiceId);
       if (preferred) {
         nextMusicId = preferred.id;
@@ -80,7 +107,7 @@ export function MixerStudioView({
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [library.length]);
+  }, [library.length, settings.voiceItemId, settings.musicItemId]);
 
   useEffect(() => {
     if (!isPreviewing) return;
@@ -134,6 +161,7 @@ export function MixerStudioView({
       const newItem: LibraryItem = {
         id: newId,
         kind: role === "music" ? "music" : "uploaded",
+        trackRole: role,
         title: file.name.replace(/\.[^.]+$/, ""),
         subtitle: `Uploaded ${role === "music" ? "BG Bed" : "Voice"} · ${formatDuration(durationSec)}`,
         promptOrTranscript: file.name,
@@ -172,6 +200,7 @@ export function MixerStudioView({
       const newItem: LibraryItem = {
         id: newId,
         kind: "music",
+        trackRole: "music",
         title: `${preset.label} (${preset.defaultBpm} BPM)`,
         subtitle: `48 kHz Local Synth · ${formatDuration(rendered.durationSec)}`,
         promptOrTranscript: preset.description,
@@ -342,24 +371,49 @@ export function MixerStudioView({
       setMixedUrl(result.dataUrl);
       setMixedDuration(result.durationSec);
 
-      const mixTitle = [
-        selectedVoice?.title || "",
-        selectedMusic?.title ? `+ ${selectedMusic.title}` : "",
-      ]
-        .filter(Boolean)
-        .join(" ");
+      const hasVoice = Boolean(voiceBuffer);
+      const hasMusic = Boolean(musicBuffer);
+      const renderedRole: TrackRole =
+        !hasVoice && hasMusic
+          ? "music-mix"
+          : hasVoice && !hasMusic
+            ? "voice"
+            : "voice-music-master";
+      const renderedKind: LibraryItem["kind"] =
+        renderedRole === "music-mix"
+          ? "music"
+          : renderedRole === "voice"
+            ? "voice"
+            : "mix";
+
+      const mixTitle =
+        renderedRole === "music-mix"
+          ? `${selectedMusic?.title || "Background Music"} (Music Mix)`
+          : renderedRole === "voice"
+            ? `${selectedVoice?.title || "Voiceover"} (Mastered)`
+            : [selectedVoice?.title || "", selectedMusic?.title ? `+ ${selectedMusic.title}` : ""]
+                .filter(Boolean)
+                .join(" ");
 
       const newItem: LibraryItem = {
         id: `mix-${Date.now()}`,
-        kind: "mix",
+        kind: renderedKind,
+        trackRole: renderedRole,
         title: mixTitle || "Combined Master Mix",
-        subtitle: `Master Mix · ${formatDuration(result.durationSec)} · Ducking ${settings.duckingDb} dB`,
-        promptOrTranscript: `Combined mix of ${selectedVoice?.title || "Voice"} and ${selectedMusic?.title || "Music"}`,
-        tags: ["mix", "master", "wav"],
+        subtitle: `${getTrackRoleLabel(renderedRole)} · ${formatDuration(result.durationSec)}${hasVoice && hasMusic ? ` · Ducking ${settings.duckingDb} dB` : ""}`,
+        promptOrTranscript:
+          renderedRole === "music-mix"
+            ? `Music-only mix from ${selectedMusic?.title || "Music Track"}`
+            : `Combined mix of ${selectedVoice?.title || "Voice"}${hasMusic ? ` and ${selectedMusic?.title || "Music"}` : ""}`,
+        tags:
+          renderedRole === "music-mix"
+            ? ["mix", "music-only", "wav"]
+            : ["mix", "master", "wav"],
         createdAt: Date.now(),
         durationSec: result.durationSec,
         mimeType: "audio/wav",
         hasAudio: true,
+        bpm: selectedMusic?.bpm,
       };
 
       await onAddLibraryItem(newItem, result.dataUrl);
@@ -500,7 +554,7 @@ export function MixerStudioView({
                   className="w-full text-xs bg-zinc-50 border border-zinc-200 rounded-lg px-2.5 py-2 text-zinc-900 focus:outline-none focus:border-zinc-950"
                 >
                   <option value="raw">Original (Keep Source Audio)</option>
-                  <option value="studio-pure">Google Studio Pure (48 kHz Uncolored)</option>
+                  <option value="studio-pure">Studio Pure (48 kHz Uncolored)</option>
                   <option value="reel-punch">Reel Punch (48 kHz EQ + Comp)</option>
                   <option value="warm-friendly">Warm Friendly Broadcast (48 kHz)</option>
                 </select>
@@ -511,7 +565,7 @@ export function MixerStudioView({
               <CanvasWaveform
                 libraryItemId={selectedVoice.id}
                 title={selectedVoice.title}
-                subtitle={`Track 01 · ${selectedVoice.kind} · ${formatDuration(selectedVoice.durationSec)}`}
+                subtitle={`Track 01 · ${getTrackRoleLabel(inferTrackRole(selectedVoice))} · ${formatDuration(selectedVoice.durationSec)}`}
                 accentColor="dark"
                 gainScale={settings.voiceGain}
                 height={62}

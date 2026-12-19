@@ -2,7 +2,25 @@ export type StudioTab = "understand" | "voice" | "music" | "mixer" | "search";
 
 export type LibraryItemKind = "uploaded" | "voice" | "music" | "mix" | "blueprint";
 
+export type TrackRole = "voice" | "music" | "sfx" | "music-mix" | "voice-music-master";
+
 export type VoiceGender = "Male" | "Female";
+
+export type EngineModeCategory =
+  | "local-true-clone"
+  | "cloud-standard-tts"
+  | "cloud-voice-design"
+  | "native-replication"
+  | "browser-preview";
+
+export type CloneExecutionRuntime = "browser-native" | "expert-python-server";
+
+export type LocalCloneModelId =
+  | "browser-chatterbox-multilingual"
+  | "browser-pocket-hindi"
+  | "browser-pocket-english"
+  | "chatterbox-multilingual"
+  | "indicf5";
 
 export interface AudioAnalysisResult {
   title: string;
@@ -25,10 +43,141 @@ export interface VoiceMatchCandidate {
   languageCode: string;
   pitch: string;
   description: string;
-  similarityScore: number;
+  similarityScore?: number;
+  provider?: string;
+  supportsTrueClone?: boolean;
+  licenseNote?: string;
 }
 
-export type VoiceMasteringPreset = "studio-pure" | "reel-punch" | "warm-friendly" | "raw";
+export type VoiceMasteringPreset =
+  | "raw-reference"
+  | "studio-pure"
+  | "reel-punch"
+  | "warm-friendly"
+  | "raw";
+
+export interface AcousticEvaluationReport {
+  evaluatedAt: number;
+  referenceDurationSec: number;
+  generatedDurationSec: number;
+  speakerEmbeddingSimilarityPct?: number | null;
+  speakerVerificationModel?: string;
+  speakerRawCosine?: number | null;
+  speakerBandLabel?: string;
+  sameSpeakerTypicalRange?: string;
+  differentSpeakerTypicalRange?: string;
+  honestCalibrationNote?: string;
+  timbreSpectralScore: number;
+  pitchMatchScore: number;
+  rhythmCadenceScore: number;
+  audioQualityScore: number;
+  f0RefHz: number;
+  f0GenHz: number;
+  snrGenDb: number;
+  clippingRatioGen: number;
+  methodSummary: string;
+  disclaimer: string;
+}
+
+export interface ClonedGenerationHistoryEntry {
+  id: string;
+  timestamp: number;
+  scriptSnippet: string;
+  language: string;
+  modelId: LocalCloneModelId;
+  modelVersion: string;
+  executionProvider: string;
+  durationSec: number;
+  masteringPreset: VoiceMasteringPreset;
+  libraryItemId?: string;
+}
+
+export interface ClonedSpeakerConditioning {
+  sampleRate: number;
+  speechDurationSec: number;
+  estimatedPitchHz: number;
+  snrDb: number;
+  referenceHash: string;
+  conditioningMethod: "speech-encoder-latents" | "mimi-speaker-latents" | "python-reference-wav";
+}
+
+export interface ClonedVoiceProfile {
+  id: string;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
+  sourceFileName: string;
+  sourceMimeType: string;
+  sourceLibraryItemId?: string;
+  referenceAudioId: string;
+  rawReferenceAudioId?: string;
+  auditionAudioId?: string;
+  durationSec: number;
+  speechDurationSec: number;
+  trimStartSec: number;
+  trimEndSec: number;
+  sampleRate: number;
+  snrDb: number;
+  clippingRatio: number;
+  silenceTrimmed: boolean;
+  noiseReductionApplied: boolean;
+  multiSpeakerWarning: boolean;
+  musicRiskWarning: boolean;
+  qualityStatus: "good" | "warning" | "insufficient";
+  qualityWarnings: string[];
+  referenceTranscript: string;
+  transcriptSource: "none" | "transcribed" | "user-edited";
+  authorizedOwnerConfirmed: boolean;
+  languageHint: "auto" | "hi" | "en" | "hinglish";
+  preferredModel: LocalCloneModelId;
+  modelVersion?: string;
+  speakerConditioning?: ClonedSpeakerConditioning;
+  pronunciationEntries?: PronunciationEntry[];
+  fidelityMode: "maximum-reference-fidelity" | "custom-delivery";
+  customDeliveryNotes?: string;
+  generationHistory?: ClonedGenerationHistoryEntry[];
+  lastEvaluation?: AcousticEvaluationReport | null;
+}
+
+export interface PronunciationEntry {
+  id: string;
+  term: string;
+  spokenForm: string;
+  category: "brand" | "character" | "term";
+  caseSensitive?: boolean;
+}
+
+export interface LocalEngineConfig {
+  executionRuntime?: CloneExecutionRuntime;
+  backendUrl: string;
+  authToken?: string;
+  preferredModel: LocalCloneModelId;
+  targetSampleRate: 24000 | 48000;
+  lufsTarget: -16 | -14 | -18;
+  noiseReduceOutput: boolean;
+  exaggeration?: number;
+  cfgWeight?: number;
+}
+
+export interface GenerationDiagnostics {
+  requestId: string;
+  timestamp: number;
+  engineId: string;
+  engineLabel: string;
+  engineCategory: EngineModeCategory;
+  provider: string;
+  modelVersion: string;
+  localVsCloud: "local" | "cloud" | "browser";
+  supportsReferenceCloning: boolean;
+  languagesSupported: string;
+  knownRequestLimits: string;
+  status: "success" | "failed" | "cancelled";
+  durationMs: number;
+  nativeSampleRate: number;
+  outputSampleRate: number;
+  isUpsampled: boolean;
+  errorMessage?: string;
+}
 
 export interface VoiceStyleProfile {
   id: string;
@@ -41,6 +190,7 @@ export interface VoiceStyleProfile {
   closestPrebuiltVoice: string;
   closestVoiceLabel?: string;
   similarityScore?: number;
+  styleFitLabel?: string;
   voiceCandidates?: VoiceMatchCandidate[];
   languageMix: string;
   accentAndTimbre?: string;
@@ -71,6 +221,7 @@ export interface VoiceStyleProfile {
 export interface LibraryItem {
   id: string;
   kind: LibraryItemKind;
+  trackRole?: TrackRole;
   title: string;
   subtitle: string;
   promptOrTranscript: string;
@@ -83,7 +234,11 @@ export interface LibraryItem {
   bpm?: number;
   mood?: string;
   voiceProfileId?: string;
+  clonedVoiceId?: string;
   voiceName?: string;
+  engineUsed?: string;
+  nativeSampleRate?: number;
+  outputSampleRate?: number;
   voiceProfileSnapshot?: VoiceStyleProfile;
   analysis?: AudioAnalysisResult;
   embedding?: number[];
@@ -99,6 +254,11 @@ export interface SpeechBlock {
   id: string;
   text: string;
   style: string;
+  pauseAfterMs?: number;
+  clonedVoiceId?: string;
+  lastAudioDataUrl?: string;
+  lastDurationSec?: number;
+  lastEngineUsed?: string;
 }
 
 export interface MixerSettings {
@@ -112,6 +272,27 @@ export interface MixerSettings {
   musicOffsetSec: number;
   loopMusic: boolean;
   voiceMastering?: VoiceMasteringPreset;
+}
+
+export function inferTrackRole(item: LibraryItem): TrackRole {
+  if (item.trackRole) return item.trackRole;
+  const tags = Array.isArray(item.tags) ? item.tags : [];
+  const subtitle = (item.subtitle || "").toLowerCase();
+  if (item.kind === "voice") return "voice";
+  if (item.kind === "music") {
+    return tags.includes("sfx") ? "sfx" : "music";
+  }
+  if (item.kind === "mix") {
+    if (tags.includes("music-only") || subtitle.includes("music only")) {
+      return "music-mix";
+    }
+    return "voice-music-master";
+  }
+  if (tags.includes("bg") || tags.includes("bgm") || tags.includes("music")) {
+    return "music";
+  }
+  if (tags.includes("sfx")) return "sfx";
+  return "voice";
 }
 
 export const STUDIO_VOICES: ReadonlyArray<{
@@ -245,7 +426,6 @@ export const HINGLISH_REEL_PRESETS: VoiceStyleProfile[] = [
     sourceMimeType: "preset/studio",
     closestPrebuiltVoice: "en-in-commercial-1",
     closestVoiceLabel: "23yo Indian Hinglish Creator (en-IN)",
-    similarityScore: 98,
     languageMix: "Hinglish (Hindi + English)",
     accentAndTimbre: "Native Indian Hinglish creator, 20s-30s bright open-chest tenor, authentic Delhi/Mumbai dost cadence",
     voiceDesignStyle:
@@ -314,7 +494,6 @@ export const HINGLISH_REEL_PRESETS: VoiceStyleProfile[] = [
     sourceMimeType: "preset/studio",
     closestPrebuiltVoice: "en-in-commercial-2",
     closestVoiceLabel: "24yo Indian Hinglish Creator (en-IN)",
-    similarityScore: 98,
     languageMix: "Hinglish (Hindi + English)",
     accentAndTimbre: "Native Indian Hinglish female creator, warm expressive forward alto, crisp urban Indian diction",
     voiceDesignStyle:

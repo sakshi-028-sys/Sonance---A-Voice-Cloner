@@ -1,12 +1,19 @@
 export class ApiResponseError extends Error {
   status: number;
-  requiresPaidKey?: boolean;
+  requestId?: string;
+  failingEngine?: string;
 
-  constructor(message: string, status = 500, requiresPaidKey = false) {
+  constructor(
+    message: string,
+    status = 500,
+    requestId?: string,
+    failingEngine?: string
+  ) {
     super(message);
     this.name = "ApiResponseError";
     this.status = status;
-    this.requiresPaidKey = requiresPaidKey;
+    this.requestId = requestId;
+    this.failingEngine = failingEngine;
   }
 }
 
@@ -33,14 +40,8 @@ export async function safeFetchJson<T = Record<string, unknown>>(
 
   if (!trimmed) {
     if (!res.ok) {
-      if (res.status === 404 || res.status === 405) {
-        throw new ApiResponseError(
-          `Backend API endpoint is unavailable on this static host (HTTP ${res.status}). Deploy the Netlify Functions backend with GEMINI_API_KEY configured, or set VITE_API_BASE_URL to your live server URL.`,
-          res.status
-        );
-      }
       throw new ApiResponseError(
-        `Server returned an empty error response (HTTP ${res.status}).`,
+        `Endpoint unavailable (HTTP ${res.status}). Primary browser-native AI runs directly on-device with no server needed.`,
         res.status
       );
     }
@@ -53,26 +54,8 @@ export async function safeFetchJson<T = Record<string, unknown>>(
     trimmed.toLowerCase().startsWith("<html");
 
   if (looksLikeHtml) {
-    if (res.status === 413) {
-      throw new ApiResponseError(
-        "Media payload is too large for the live server (limit ~20 MB). Please upload a shorter clip or MP3.",
-        413
-      );
-    }
-    if (res.status === 404 || res.status === 405) {
-      throw new ApiResponseError(
-        `Backend API endpoint is unavailable on this static host (HTTP ${res.status}). Deploy the Netlify Functions backend with GEMINI_API_KEY configured, or set VITE_API_BASE_URL to your live server URL.`,
-        res.status
-      );
-    }
-    if (res.status === 502 || res.status === 503 || res.status === 504) {
-      throw new ApiResponseError(
-        `Live server gateway timed out or is restarting (HTTP ${res.status}). Please retry in a moment.`,
-        res.status
-      );
-    }
     throw new ApiResponseError(
-      `Live API endpoint returned HTML instead of JSON (HTTP ${res.status}). Ensure the backend API server or Netlify Function is deployed and running.`,
+      `Optional backend endpoint returned HTML (HTTP ${res.status}).`,
       res.status || 500
     );
   }
@@ -82,7 +65,7 @@ export async function safeFetchJson<T = Record<string, unknown>>(
     data = JSON.parse(trimmed);
   } catch {
     throw new ApiResponseError(
-      `Unexpected non-JSON response from server (HTTP ${res.status}).`,
+      `Unexpected non-JSON response (HTTP ${res.status}).`,
       res.status || 500
     );
   }
@@ -92,17 +75,15 @@ export async function safeFetchJson<T = Record<string, unknown>>(
       error?: string;
       errorMessage?: string;
       message?: string;
-      requiresPaidKey?: boolean;
+      requestId?: string;
+      failingEngine?: string;
     };
     const extracted = errObj?.error || errObj?.errorMessage || errObj?.message;
-    const fallbackMsg =
-      res.status === 502 || res.status === 504
-        ? `Live API function timed out or crashed (HTTP ${res.status}). Retry with a shorter script or High-Quota Fast mode, or check GEMINI_API_KEY in Netlify environment variables.`
-        : `Request failed with HTTP ${res.status}.`;
     throw new ApiResponseError(
-      extracted || fallbackMsg,
+      extracted || `Request failed with HTTP ${res.status}.`,
       res.status,
-      Boolean(errObj?.requiresPaidKey)
+      errObj?.requestId,
+      errObj?.failingEngine
     );
   }
 
