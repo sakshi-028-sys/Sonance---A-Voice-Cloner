@@ -2,25 +2,7 @@ export type StudioTab = "understand" | "voice" | "music" | "mixer" | "search";
 
 export type LibraryItemKind = "uploaded" | "voice" | "music" | "mix" | "blueprint";
 
-export type TrackRole = "voice" | "music" | "sfx" | "music-mix" | "voice-music-master";
-
 export type VoiceGender = "Male" | "Female";
-
-export type EngineModeCategory =
-  | "local-true-clone"
-  | "cloud-standard-tts"
-  | "cloud-voice-design"
-  | "native-replication"
-  | "browser-preview";
-
-export type CloneExecutionRuntime = "browser-native" | "expert-python-server";
-
-export type LocalCloneModelId =
-  | "browser-chatterbox-multilingual"
-  | "browser-pocket-hindi"
-  | "browser-pocket-english"
-  | "chatterbox-multilingual"
-  | "indicf5";
 
 export interface AudioAnalysisResult {
   title: string;
@@ -43,154 +25,18 @@ export interface VoiceMatchCandidate {
   languageCode: string;
   pitch: string;
   description: string;
-  similarityScore?: number;
-  provider?: string;
-  supportsTrueClone?: boolean;
-  licenseNote?: string;
-}
-
-export type VoiceMasteringPreset =
-  | "raw-reference"
-  | "studio-pure"
-  | "reel-punch"
-  | "warm-friendly"
-  | "raw";
-
-export interface AcousticEvaluationReport {
-  evaluatedAt: number;
-  referenceDurationSec: number;
-  generatedDurationSec: number;
-  speakerEmbeddingSimilarityPct?: number | null;
-  speakerVerificationModel?: string;
-  speakerRawCosine?: number | null;
-  speakerBandLabel?: string;
-  sameSpeakerTypicalRange?: string;
-  differentSpeakerTypicalRange?: string;
-  honestCalibrationNote?: string;
-  timbreSpectralScore: number;
-  pitchMatchScore: number;
-  rhythmCadenceScore: number;
-  audioQualityScore: number;
-  f0RefHz: number;
-  f0GenHz: number;
-  snrGenDb: number;
-  clippingRatioGen: number;
-  methodSummary: string;
-  disclaimer: string;
-}
-
-export interface ClonedGenerationHistoryEntry {
-  id: string;
-  timestamp: number;
-  scriptSnippet: string;
-  language: string;
-  modelId: LocalCloneModelId;
-  modelVersion: string;
-  executionProvider: string;
-  durationSec: number;
-  masteringPreset: VoiceMasteringPreset;
-  libraryItemId?: string;
-}
-
-export interface ClonedSpeakerConditioning {
-  sampleRate: number;
-  speechDurationSec: number;
-  estimatedPitchHz: number;
-  snrDb: number;
-  referenceHash: string;
-  conditioningMethod: "speech-encoder-latents" | "mimi-speaker-latents" | "python-reference-wav";
-}
-
-export interface ClonedVoiceProfile {
-  id: string;
-  name: string;
-  createdAt: number;
-  updatedAt: number;
-  sourceFileName: string;
-  sourceMimeType: string;
-  sourceLibraryItemId?: string;
-  referenceAudioId: string;
-  rawReferenceAudioId?: string;
-  auditionAudioId?: string;
-  durationSec: number;
-  speechDurationSec: number;
-  trimStartSec: number;
-  trimEndSec: number;
-  sampleRate: number;
-  snrDb: number;
-  clippingRatio: number;
-  silenceTrimmed: boolean;
-  noiseReductionApplied: boolean;
-  multiSpeakerWarning: boolean;
-  musicRiskWarning: boolean;
-  qualityStatus: "good" | "warning" | "insufficient";
-  qualityWarnings: string[];
-  referenceTranscript: string;
-  transcriptSource: "none" | "transcribed" | "user-edited";
-  authorizedOwnerConfirmed: boolean;
-  languageHint: "auto" | "hi" | "en" | "hinglish";
-  preferredModel: LocalCloneModelId;
-  modelVersion?: string;
-  speakerConditioning?: ClonedSpeakerConditioning;
-  pronunciationEntries?: PronunciationEntry[];
-  fidelityMode: "maximum-reference-fidelity" | "custom-delivery";
-  customDeliveryNotes?: string;
-  generationHistory?: ClonedGenerationHistoryEntry[];
-  lastEvaluation?: AcousticEvaluationReport | null;
-}
-
-export interface PronunciationEntry {
-  id: string;
-  term: string;
-  spokenForm: string;
-  category: "brand" | "character" | "term";
-  caseSensitive?: boolean;
-}
-
-export interface LocalEngineConfig {
-  executionRuntime?: CloneExecutionRuntime;
-  backendUrl: string;
-  authToken?: string;
-  preferredModel: LocalCloneModelId;
-  targetSampleRate: 24000 | 48000;
-  lufsTarget: -16 | -14 | -18;
-  noiseReduceOutput: boolean;
-  exaggeration?: number;
-  cfgWeight?: number;
-}
-
-export interface GenerationDiagnostics {
-  requestId: string;
-  timestamp: number;
-  engineId: string;
-  engineLabel: string;
-  engineCategory: EngineModeCategory;
-  provider: string;
-  modelVersion: string;
-  localVsCloud: "local" | "cloud" | "browser";
-  supportsReferenceCloning: boolean;
-  languagesSupported: string;
-  knownRequestLimits: string;
-  status: "success" | "failed" | "cancelled";
-  durationMs: number;
-  nativeSampleRate: number;
-  outputSampleRate: number;
-  isUpsampled: boolean;
-  errorMessage?: string;
+  similarityScore: number;
 }
 
 export interface VoiceStyleProfile {
   id: string;
   name: string;
   gender: VoiceGender;
-  languageCode?: string;
-  spectralProfile?: string;
   sourceFileName: string;
   sourceMimeType: string;
   closestPrebuiltVoice: string;
   closestVoiceLabel?: string;
   similarityScore?: number;
-  styleFitLabel?: string;
   voiceCandidates?: VoiceMatchCandidate[];
   languageMix: string;
   accentAndTimbre?: string;
@@ -207,12 +53,9 @@ export interface VoiceStyleProfile {
   pauseAndRhythmPattern: string;
   punchlineImpact: string;
   wordClarityNotes: string;
-  recommendedMasteringPreset: VoiceMasteringPreset;
+  recommendedMasteringPreset: "reel-punch" | "warm-friendly" | "raw";
   speechRateWpm: number;
   rateCalibration?: number;
-  targetPitchHz?: number;
-  pitchCalibrationSemitones?: number;
-  spectralTilt?: "Warm/Deep" | "Balanced" | "Bright/Crisp";
   referenceTranscript: string;
   createdAt: number;
   isBuiltInPreset?: boolean;
@@ -221,7 +64,6 @@ export interface VoiceStyleProfile {
 export interface LibraryItem {
   id: string;
   kind: LibraryItemKind;
-  trackRole?: TrackRole;
   title: string;
   subtitle: string;
   promptOrTranscript: string;
@@ -234,11 +76,7 @@ export interface LibraryItem {
   bpm?: number;
   mood?: string;
   voiceProfileId?: string;
-  clonedVoiceId?: string;
   voiceName?: string;
-  engineUsed?: string;
-  nativeSampleRate?: number;
-  outputSampleRate?: number;
   voiceProfileSnapshot?: VoiceStyleProfile;
   analysis?: AudioAnalysisResult;
   embedding?: number[];
@@ -248,17 +86,6 @@ export interface DialogueTurn {
   id: string;
   speaker: "1" | "2";
   text: string;
-}
-
-export interface SpeechBlock {
-  id: string;
-  text: string;
-  style: string;
-  pauseAfterMs?: number;
-  clonedVoiceId?: string;
-  lastAudioDataUrl?: string;
-  lastDurationSec?: number;
-  lastEngineUsed?: string;
 }
 
 export interface MixerSettings {
@@ -271,51 +98,20 @@ export interface MixerSettings {
   musicFadeOutSec: number;
   musicOffsetSec: number;
   loopMusic: boolean;
-  voiceMastering?: VoiceMasteringPreset;
-}
-
-export function inferTrackRole(item: LibraryItem): TrackRole {
-  if (item.trackRole) return item.trackRole;
-  const tags = Array.isArray(item.tags) ? item.tags : [];
-  const subtitle = (item.subtitle || "").toLowerCase();
-  if (item.kind === "voice") return "voice";
-  if (item.kind === "music") {
-    return tags.includes("sfx") ? "sfx" : "music";
-  }
-  if (item.kind === "mix") {
-    if (tags.includes("music-only") || subtitle.includes("music only")) {
-      return "music-mix";
-    }
-    return "voice-music-master";
-  }
-  if (tags.includes("bg") || tags.includes("bgm") || tags.includes("music")) {
-    return "music";
-  }
-  if (tags.includes("sfx")) return "sfx";
-  return "voice";
+  voiceMastering?: "reel-punch" | "warm-friendly" | "raw";
 }
 
 export const STUDIO_VOICES: ReadonlyArray<{
   name: string;
   label: string;
   gender: VoiceGender;
-  languageCode: string;
   tone: string;
   bestFor: string;
 }> = [
   {
-    name: "en-us-fola",
-    label: "Fola (Flagship Studio)",
-    gender: "Female",
-    languageCode: "en-US",
-    tone: "Clear and friendly · Medium pitch",
-    bestFor: "AI Studio default natural Hinglish/English narration & clarity",
-  },
-  {
     name: "en-in-commercial-1",
     label: "Desi Creator (en-IN)",
     gender: "Male",
-    languageCode: "en-IN",
     tone: "23yo Indian Hinglish Influencer · Enthusiastic & fun",
     bestFor: "Viral Hinglish Reels, high-energy buddy sarcasm",
   },
@@ -323,7 +119,6 @@ export const STUDIO_VOICES: ReadonlyArray<{
     name: "en-in-commercial-2",
     label: "Desi Youth Female (en-IN)",
     gender: "Female",
-    languageCode: "en-IN",
     tone: "24yo Indian Hinglish Influencer · Bright & youthful",
     bestFor: "Upbeat Hinglish Reels, playful shararat & hooks",
   },
@@ -331,7 +126,6 @@ export const STUDIO_VOICES: ReadonlyArray<{
     name: "en-in-commercial-3",
     label: "Confident Creator Female (en-IN)",
     gender: "Female",
-    languageCode: "en-IN",
     tone: "22yo Indian Hinglish Influencer · Clear & sharp",
     bestFor: "Explainers, sharp contrast points & punchlines",
   },
@@ -339,7 +133,6 @@ export const STUDIO_VOICES: ReadonlyArray<{
     name: "hi-in-podcaster-8",
     label: "Delhi Host (hi-IN)",
     gender: "Male",
-    languageCode: "hi-IN",
     tone: "Delhi Hindi/Urdu Radio Host · Engaging & fun",
     bestFor: "Storytelling, friendly roast & dramatic timing",
   },
@@ -347,15 +140,13 @@ export const STUDIO_VOICES: ReadonlyArray<{
     name: "Puck",
     label: "Puck (Studio)",
     gender: "Male",
-    languageCode: "en-US",
-    tone: "Upbeat, energetic tenor",
+    tone: "Bright, energetic tenor",
     bestFor: "Reel King hooks, friendly sarcasm, high energy",
   },
   {
     name: "Fenrir",
     label: "Fenrir (Studio)",
     gender: "Male",
-    languageCode: "en-US",
     tone: "Textured, commanding mid-low",
     bestFor: "Punchy storytelling, dramatic comic timing",
   },
@@ -363,7 +154,6 @@ export const STUDIO_VOICES: ReadonlyArray<{
     name: "Charon",
     label: "Charon (Studio)",
     gender: "Male",
-    languageCode: "en-US",
     tone: "Deep, open-throat baritone",
     bestFor: "Bold authority, sustained chest pressure",
   },
@@ -371,49 +161,15 @@ export const STUDIO_VOICES: ReadonlyArray<{
     name: "Kore",
     label: "Kore (Studio)",
     gender: "Female",
-    languageCode: "en-US",
-    tone: "Firm, ultra-clear alto",
+    tone: "Warm, ultra-clear alto",
     bestFor: "Reel Queen Hinglish hooks, clean diction, friendly host",
   },
   {
     name: "Zephyr",
     label: "Zephyr (Studio)",
     gender: "Female",
-    languageCode: "en-US",
     tone: "Bright, playful conversational light",
     bestFor: "Witty banter, fast Hinglish storytelling & shararat",
-  },
-  {
-    name: "Aoede",
-    label: "Aoede (Studio)",
-    gender: "Female",
-    languageCode: "en-US",
-    tone: "Breezy, light & relaxed · Medium pitch",
-    bestFor: "Lifestyle vlogs, conversational scripts",
-  },
-  {
-    name: "Achird",
-    label: "Achird (Studio)",
-    gender: "Male",
-    languageCode: "en-US",
-    tone: "Friendly, approachable & warm · Lower-mid",
-    bestFor: "Casual walkthroughs, tutorials & friendly vlogs",
-  },
-  {
-    name: "Despina",
-    label: "Despina (Studio)",
-    gender: "Female",
-    languageCode: "en-US",
-    tone: "Smooth, mellow & polished",
-    bestFor: "Ads, explainers & calm narration",
-  },
-  {
-    name: "Orus",
-    label: "Orus (Studio)",
-    gender: "Male",
-    languageCode: "en-US",
-    tone: "Firm, serious & direct",
-    bestFor: "News briefs, authority readouts & trailers",
   },
 ];
 
@@ -426,6 +182,7 @@ export const HINGLISH_REEL_PRESETS: VoiceStyleProfile[] = [
     sourceMimeType: "preset/studio",
     closestPrebuiltVoice: "en-in-commercial-1",
     closestVoiceLabel: "23yo Indian Hinglish Creator (en-IN)",
+    similarityScore: 98,
     languageMix: "Hinglish (Hindi + English)",
     accentAndTimbre: "Native Indian Hinglish creator, 20s-30s bright open-chest tenor, authentic Delhi/Mumbai dost cadence",
     voiceDesignStyle:
@@ -494,6 +251,7 @@ export const HINGLISH_REEL_PRESETS: VoiceStyleProfile[] = [
     sourceMimeType: "preset/studio",
     closestPrebuiltVoice: "en-in-commercial-2",
     closestVoiceLabel: "24yo Indian Hinglish Creator (en-IN)",
+    similarityScore: 98,
     languageMix: "Hinglish (Hindi + English)",
     accentAndTimbre: "Native Indian Hinglish female creator, warm expressive forward alto, crisp urban Indian diction",
     voiceDesignStyle:

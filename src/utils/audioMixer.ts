@@ -229,389 +229,197 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
-export interface VoiceCloneCalibration {
-  rateCalibration?: number;
-  pitchSemitones?: number;
-  spectralMatch?: "Warm/Deep" | "Balanced" | "Bright/Crisp";
-  targetSampleRate?: 24000 | 48000;
-  lufsTarget?: -16 | -14 | -18;
-  noiseReduce?: boolean;
-}
-
-export interface MasteredAudioResult {
-  dataUrl: string;
-  durationSec: number;
-  nativeSampleRate: number;
-  outputSampleRate: number;
-  isUpsampled: boolean;
-}
-
-function applySafeLoudnessNormalization(samples: Float32Array, targetLufs = -16): void {
-  if (samples.length === 0) return;
-  let sumSq = 0;
-  let peak = 0;
-  for (let i = 0; i < samples.length; i++) {
-    const s = samples[i];
-    sumSq += s * s;
-    const abs = Math.abs(s);
-    if (abs > peak) peak = abs;
-  }
-  const rms = Math.sqrt(sumSq / samples.length);
-  if (rms < 1e-4 || peak < 1e-4) return;
-  // Approximate integrated LUFS from RMS (-3 dB offset baseline on speech)
-  const targetRms = Math.pow(10, targetLufs / 20);
-  const desiredGain = targetRms / rms;
-  const maxSafeGain = 0.94 / peak;
-  const gain = Math.min(3.2, desiredGain, maxSafeGain);
-  for (let i = 0; i < samples.length; i++) {
-    const x = samples[i] * gain;
-    samples[i] =
-      Math.abs(x) > 0.92
-        ? Math.sign(x) * (0.92 + 0.04 * Math.tanh((Math.abs(x) - 0.92) / 0.1))
-        : x;
-  }
-}
-
-export async function concatenateAudioSegmentsWav(
-  segments: Array<{ audioDataUrl: string; pauseAfterMs?: number }>,
-  targetSampleRate = 24000
-): Promise<{ dataUrl: string; durationSec: number; sampleRate: number }> {
-  const valid = segments.filter((s) => Boolean(s.audioDataUrl));
-  if (valid.length === 0) {
-    throw new Error("No audio segments available to merge.");
-  }
-
-  const decodedList = await Promise.all(
-    valid.map(async (seg) => ({
-      buffer: await decodeAudioDataUrl(seg.audioDataUrl),
-      pauseAfterMs: Math.max(0, Math.min(5000, seg.pauseAfterMs ?? 250)),
-    }))
-  );
-
-  // Resample each segment to uniform targetSampleRate mono first
-  const monoChunks: Float32Array[] = [];
-  let totalSamples = 0;
-
-  for (let idx = 0; idx < decodedList.length; idx++) {
-    const { buffer, pauseAfterMs } = decodedList[idx];
-    let chunk: Float32Array;
-    if (buffer.sampleRate === targetSampleRate) {
-      chunk = buffer.getChannelData(0);
-    } else {
-      const frames = Math.max(1, Math.ceil(buffer.duration * targetSampleRate));
-      const offline = new OfflineAudioContext(1, frames, targetSampleRate);
-      const src = offline.createBufferSource();
-      src.buffer = buffer;
-      src.connect(offline.destination);
-      src.start(0);
-      const resampled = await offline.startRendering();
-      chunk = resampled.getChannelData(0);
-    }
-    monoChunks.push(chunk);
-    totalSamples += chunk.length;
-
-    if (idx < decodedList.length - 1 && pauseAfterMs > 0) {
-      const pauseSamples = Math.floor((pauseAfterMs / 1000) * targetSampleRate);
-      if (pauseSamples > 0) {
-        monoChunks.push(new Float32Array(pauseSamples));
-        totalSamples += pauseSamples;
-      }
-    }
-  }
-
-  const mergedBuffer = new AudioBuffer({
-    length: Math.max(1, totalSamples),
-    numberOfChannels: 1,
-    sampleRate: targetSampleRate,
-  });
-  const out = mergedBuffer.getChannelData(0);
-  let cursor = 0;
-  for (const chunk of monoChunks) {
-    out.set(chunk, cursor);
-    cursor += chunk.length;
-  }
-
-  const blob = encodeWavFromAudioBuffer(mergedBuffer);
-  return {
-    dataUrl: await blobToDataUrl(blob),
-    durationSec: mergedBuffer.duration,
-    sampleRate: targetSampleRate,
-  };
-}
-
-function olaStretchMono(input: Float32Array, sampleRate: number, stretchRatio: number): Float32Array {
-  if (Math.abs(stretchRatio - 1.0) < 0.01 || input.length < sampleRate * 0.1) {
-    return input;
-  }
-  const winSize = Math.max(256, Math.round(sampleRate * 0.028));
-  const synthesisHop = Math.max(64, Math.floor(winSize / 4));
-  const analysisHop = Math.max(32, synthesisHop / stretchRatio);
-  const outLength = Math.max(1, Math.round(input.length * stretchRatio));
-  const output = new Float32Array(outLength + winSize);
-  const norm = new Float32Array(outLength + winSize);
-
-  const hann = new Float32Array(winSize);
-  for (let i = 0; i < winSize; i++) {
-    hann[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (winSize - 1)));
-  }
-
-  let readPos = 0;
-  let writePos = 0;
-  while (writePos < outLength && Math.floor(readPos) < input.length) {
-    const r0 = Math.floor(readPos);
-    const frac = readPos - r0;
-    for (let i = 0; i < winSize; i++) {
-      const idx = r0 + i;
-      const s0 = idx < input.length ? input[idx] : 0;
-      const s1 = idx + 1 < input.length ? input[idx + 1] : s0;
-      const sample = (s0 + (s1 - s0) * frac) * hann[i];
-      output[writePos + i] += sample;
-      norm[writePos + i] += hann[i];
-    }
-    readPos += analysisHop;
-    writePos += synthesisHop;
-  }
-
-  const trimmed = new Float32Array(outLength);
-  for (let i = 0; i < outLength; i++) {
-    trimmed[i] = norm[i] > 1e-4 ? output[i] / norm[i] : output[i];
-  }
-  return trimmed;
-}
-
 export async function masterVoiceWav(
   audioDataUrl: string,
-  preset: "raw-reference" | "studio-pure" | "reel-punch" | "warm-friendly" | "raw",
-  rateOrCalibration: number | VoiceCloneCalibration = 1.0
-): Promise<MasteredAudioResult> {
+  preset: "reel-punch" | "warm-friendly" | "raw",
+  rateCalibration = 1.0
+): Promise<{ dataUrl: string; durationSec: number }> {
   const inputBuffer = await decodeAudioDataUrl(audioDataUrl);
   if (inputBuffer.length === 0 || inputBuffer.duration <= 0) {
     throw new Error("Decoded audio is empty.");
   }
 
-  const nativeSampleRate = inputBuffer.sampleRate || 24000;
-  const cal: VoiceCloneCalibration =
-    typeof rateOrCalibration === "number"
-      ? { rateCalibration: rateOrCalibration }
-      : rateOrCalibration || {};
-  const safeRate = Math.min(1.12, Math.max(0.9, cal.rateCalibration || 1.0));
-  const safePitchSemitones = Math.min(3.0, Math.max(-3.0, cal.pitchSemitones || 0));
-  const pitchFactor = Math.abs(safePitchSemitones) >= 0.12 ? Math.pow(2, safePitchSemitones / 12) : 1.0;
+  const safeRate = Math.min(1.12, Math.max(0.9, rateCalibration || 1.0));
 
-  const isRawIdentity = preset === "raw" || preset === "raw-reference";
-
-  let workingBuffer: AudioBuffer = inputBuffer;
-  if (!isRawIdentity && pitchFactor !== 1.0) {
-    const stretchedMono = olaStretchMono(inputBuffer.getChannelData(0), inputBuffer.sampleRate, pitchFactor);
-    const stretchBuf = new AudioBuffer({
-      length: stretchedMono.length,
-      numberOfChannels: 1,
-      sampleRate: inputBuffer.sampleRate,
-    });
-    stretchBuf.getChannelData(0).set(stretchedMono);
-    workingBuffer = stretchBuf;
-  }
-
-  const effectivePlaybackRate = safeRate * (!isRawIdentity ? pitchFactor : 1.0);
-
-  // Raw / Raw Reference: preserve speaker timbre strictly without artificial EQ/formant alteration
-  if (isRawIdentity) {
-    const requestedRate = cal.targetSampleRate || nativeSampleRate;
-    const needsRateChange = Math.abs(safeRate - 1.0) >= 0.005 || requestedRate !== nativeSampleRate;
-    const needsFilter = Boolean(cal.noiseReduce) || typeof cal.lufsTarget === "number";
-
-    if (preset === "raw" && !needsRateChange && !cal.noiseReduce) {
-      return {
-        dataUrl: audioDataUrl,
-        durationSec: inputBuffer.duration,
-        nativeSampleRate,
-        outputSampleRate: nativeSampleRate,
-        isUpsampled: false,
-      };
+  // Raw preset: keep genuinely unprocessed audio (zero EQ, compression, or saturation)
+  if (preset === "raw") {
+    if (Math.abs(safeRate - 1.0) < 0.005) {
+      return { dataUrl: audioDataUrl, durationSec: inputBuffer.duration };
     }
-
-    const outRate = requestedRate;
-    const rawFrames = Math.max(1, Math.ceil((inputBuffer.duration / safeRate) * outRate));
-    const rawOffline = new OfflineAudioContext(1, rawFrames, outRate);
+    const rawRate = inputBuffer.sampleRate || 24000;
+    const rawFrames = Math.max(1, Math.ceil((inputBuffer.duration / safeRate) * rawRate));
+    const rawOffline = new OfflineAudioContext(1, rawFrames, rawRate);
     const rawSrc = rawOffline.createBufferSource();
     rawSrc.buffer = inputBuffer;
     rawSrc.playbackRate.value = safeRate;
-
-    if (cal.noiseReduce) {
-      const hp = rawOffline.createBiquadFilter();
-      hp.type = "highpass";
-      hp.frequency.value = 85;
-      hp.Q.value = 0.7;
-      rawSrc.connect(hp);
-      hp.connect(rawOffline.destination);
-    } else {
-      rawSrc.connect(rawOffline.destination);
-    }
-
+    rawSrc.connect(rawOffline.destination);
     rawSrc.start(0);
     const rawRendered = await rawOffline.startRendering();
-    if (needsFilter) {
-      applySafeLoudnessNormalization(rawRendered.getChannelData(0), cal.lufsTarget || -16);
-    }
     const rawBlob = encodeWavFromAudioBuffer(rawRendered);
     return {
       dataUrl: await blobToDataUrl(rawBlob),
       durationSec: rawRendered.duration,
-      nativeSampleRate,
-      outputSampleRate: outRate,
-      isUpsampled: outRate > nativeSampleRate,
     };
   }
 
-  // Studio Pure: Uncolored studio chain (optional 48kHz upsampling + 35Hz DC filter)
-  if (preset === "studio-pure") {
-    const pureRate = cal.targetSampleRate || 48000;
-    const pureFrames = Math.max(1, Math.ceil((workingBuffer.duration / effectivePlaybackRate) * pureRate));
-    const pureOffline = new OfflineAudioContext(1, pureFrames, pureRate);
-    const pureSrc = pureOffline.createBufferSource();
-    pureSrc.buffer = workingBuffer;
-    pureSrc.playbackRate.value = effectivePlaybackRate;
-
-    const subFilter = pureOffline.createBiquadFilter();
-    subFilter.type = "highpass";
-    subFilter.frequency.value = cal.noiseReduce ? 80 : 35;
-    subFilter.Q.value = 0.7;
-
-    let tailNode: AudioNode = subFilter;
-    pureSrc.connect(subFilter);
-
-    if (cal.spectralMatch === "Warm/Deep") {
-      const chest = pureOffline.createBiquadFilter();
-      chest.type = "peaking";
-      chest.frequency.value = 165;
-      chest.Q.value = 0.8;
-      chest.gain.value = 2.0;
-      const soften = pureOffline.createBiquadFilter();
-      soften.type = "highshelf";
-      soften.frequency.value = 6500;
-      soften.gain.value = -1.6;
-      tailNode.connect(chest);
-      chest.connect(soften);
-      tailNode = soften;
-    } else if (cal.spectralMatch === "Bright/Crisp") {
-      const presence = pureOffline.createBiquadFilter();
-      presence.type = "peaking";
-      presence.frequency.value = 3600;
-      presence.Q.value = 0.9;
-      presence.gain.value = 2.1;
-      tailNode.connect(presence);
-      tailNode = presence;
-    }
-
-    tailNode.connect(pureOffline.destination);
-    pureSrc.start(0);
-    const pureRendered = await pureOffline.startRendering();
-    applySafeLoudnessNormalization(pureRendered.getChannelData(0), cal.lufsTarget || -16);
-    const pureBlob = encodeWavFromAudioBuffer(pureRendered);
-    return {
-      dataUrl: await blobToDataUrl(pureBlob),
-      durationSec: pureRendered.duration,
-      nativeSampleRate,
-      outputSampleRate: pureRate,
-      isUpsampled: pureRate > nativeSampleRate,
-    };
-  }
-
-  // Respect requested sample rate or default 48 kHz for crisp high-frequency EQ & dynamics
-  const targetRate = cal.targetSampleRate || 48000;
-  const frameCount = Math.max(1, Math.ceil((workingBuffer.duration / effectivePlaybackRate) * targetRate));
+  // Upsample mastering chain to 48 kHz for crisp high-frequency EQ & dynamics
+  const targetRate = 48000;
+  const frameCount = Math.max(1, Math.ceil((inputBuffer.duration / safeRate) * targetRate));
   const offline = new OfflineAudioContext(1, frameCount, targetRate);
 
   const source = offline.createBufferSource();
-  source.buffer = workingBuffer;
-  source.playbackRate.value = effectivePlaybackRate;
+  source.buffer = inputBuffer;
+  source.playbackRate.value = safeRate;
 
   const isPunch = preset === "reel-punch";
 
   const highpass = offline.createBiquadFilter();
   highpass.type = "highpass";
-  highpass.frequency.value = cal.noiseReduce ? 92 : isPunch ? 75 : 65;
+  highpass.frequency.value = isPunch ? 82 : 68;
   highpass.Q.value = 0.7;
 
-  // Identity-preserving subtle broadcast tilt (keeps formants and speaker vocal identity intact)
   const warmth = offline.createBiquadFilter();
   warmth.type = "peaking";
-  warmth.frequency.value = isPunch ? 180 : 160;
+  warmth.frequency.value = isPunch ? 185 : 155;
   warmth.Q.value = 0.85;
-  warmth.gain.value = isPunch ? 1.1 : 1.5;
+  warmth.gain.value = isPunch ? 2.4 : 4.2;
 
   const mudCut = offline.createBiquadFilter();
   mudCut.type = "peaking";
-  mudCut.frequency.value = isPunch ? 310 : 340;
-  mudCut.Q.value = 1.1;
-  mudCut.gain.value = isPunch ? -0.9 : -0.6;
+  mudCut.frequency.value = isPunch ? 300 : 340;
+  mudCut.Q.value = 1.2;
+  mudCut.gain.value = isPunch ? -2.0 : -1.2;
 
   const clarity = offline.createBiquadFilter();
   clarity.type = "peaking";
-  clarity.frequency.value = isPunch ? 3200 : 2500;
-  clarity.Q.value = 1.0;
-  clarity.gain.value = isPunch ? 1.6 : 0.8;
-
-  // Subtle sibilance de-esser (~6.4 kHz) so added clarity never sounds harsh on Hindi/English 's/sh'
-  const deEsser = offline.createBiquadFilter();
-  deEsser.type = "peaking";
-  deEsser.frequency.value = 6400;
-  deEsser.Q.value = 1.8;
-  deEsser.gain.value = isPunch ? -2.4 : -1.7;
+  clarity.frequency.value = isPunch ? 3300 : 2400;
+  clarity.Q.value = 1.05;
+  clarity.gain.value = isPunch ? 4.4 : 1.6;
 
   const air = offline.createBiquadFilter();
   air.type = "highshelf";
-  air.frequency.value = isPunch ? 9500 : 8000;
-  air.gain.value = isPunch ? 1.0 : -0.6;
+  air.frequency.value = isPunch ? 10000 : 7500;
+  air.gain.value = isPunch ? 3.0 : -1.5;
 
-  const noiseAirTrim = offline.createBiquadFilter();
-  noiseAirTrim.type = "lowpass";
-  noiseAirTrim.frequency.value = cal.noiseReduce ? Math.min(11500, targetRate * 0.45) : Math.min(18000, targetRate * 0.48);
-  noiseAirTrim.Q.value = 0.65;
-
-  // Stage 1: Transparent gentle leveler
+  // Stage 1: Vocal Leveler — keeps ending syllables & punchlines open and consistent
   const leveler = offline.createDynamicsCompressor();
-  leveler.threshold.value = isPunch ? -22 : -20;
-  leveler.knee.value = 18;
-  leveler.ratio.value = isPunch ? 2.0 : 1.6;
-  leveler.attack.value = 0.018;
-  leveler.release.value = 0.24;
+  leveler.threshold.value = isPunch ? -24 : -19;
+  leveler.knee.value = isPunch ? 16 : 22;
+  leveler.ratio.value = isPunch ? 2.6 : 1.9;
+  leveler.attack.value = isPunch ? 0.014 : 0.025;
+  leveler.release.value = isPunch ? 0.22 : 0.28;
 
-  // Stage 2: Subtle transient polish without pumping or identity distortion
+  // Stage 2: Transient Punch Compressor (stronger on Reel Punch, gentle broadcast glue on Warm Friendly)
   const punchComp = offline.createDynamicsCompressor();
-  punchComp.threshold.value = isPunch ? -16 : -17;
-  punchComp.knee.value = 12;
-  punchComp.ratio.value = isPunch ? 2.4 : 1.8;
-  punchComp.attack.value = isPunch ? 0.006 : 0.014;
-  punchComp.release.value = 0.14;
+  punchComp.threshold.value = isPunch ? -14 : -16;
+  punchComp.knee.value = isPunch ? 8 : 14;
+  punchComp.ratio.value = isPunch ? 4.2 : 2.4;
+  punchComp.attack.value = isPunch ? 0.003 : 0.012;
+  punchComp.release.value = isPunch ? 0.085 : 0.16;
 
   source.connect(highpass);
   highpass.connect(warmth);
   warmth.connect(mudCut);
   mudCut.connect(clarity);
-  clarity.connect(deEsser);
-  deEsser.connect(air);
-  air.connect(noiseAirTrim);
-  noiseAirTrim.connect(leveler);
+  clarity.connect(air);
+  air.connect(leveler);
   leveler.connect(punchComp);
   punchComp.connect(offline.destination);
 
   source.start(0);
   const rendered = await offline.startRendering();
 
-  const ch = rendered.getChannelData(0);
-  applySafeLoudnessNormalization(ch, cal.lufsTarget || (isPunch ? -14 : -16));
+  // Trim excessive leading silence (> 60ms) so Opening Hook hits immediately on frame 1
+  const rawChannel = rendered.getChannelData(0);
+  const sr = rendered.sampleRate;
+  let firstSpeechIdx = 0;
+  for (let i = 0; i < rawChannel.length; i++) {
+    if (Math.abs(rawChannel[i]) > 0.012) {
+      firstSpeechIdx = Math.max(0, i - Math.floor(sr * 0.035));
+      break;
+    }
+  }
+  const trimmedLen = Math.max(1, rawChannel.length - firstSpeechIdx);
+  let outBuffer: AudioBuffer = rendered;
+  if (firstSpeechIdx > Math.floor(sr * 0.06)) {
+    const trimmed = new AudioBuffer({ length: trimmedLen, numberOfChannels: 1, sampleRate: sr });
+    const dst = trimmed.getChannelData(0);
+    dst.set(rawChannel.subarray(firstSpeechIdx));
+    outBuffer = trimmed;
+  }
 
-  const wavBlob = encodeWavFromAudioBuffer(rendered);
+  const ch = outBuffer.getChannelData(0);
+
+  // Windowed RMS Vocal Pressure Rider (45ms windows) for "reel-punch":
+  // Keeps opening hook & ending punchline tail at full open volume without lifting silent pauses
+  if (isPunch) {
+    const winSamples = Math.max(1, Math.floor(sr * 0.045));
+    const numWin = Math.ceil(ch.length / winSamples);
+    const winRms = new Float32Array(numWin);
+    let activeSum = 0;
+    let activeCount = 0;
+
+    for (let w = 0; w < numWin; w++) {
+      const start = w * winSamples;
+      const end = Math.min(ch.length, start + winSamples);
+      let sq = 0;
+      for (let i = start; i < end; i++) {
+        sq += ch[i] * ch[i];
+      }
+      const rms = Math.sqrt(sq / Math.max(1, end - start));
+      winRms[w] = rms;
+      if (rms > 0.025) {
+        activeSum += rms;
+        activeCount++;
+      }
+    }
+
+    const targetRms = activeCount > 0 ? activeSum / activeCount : 0.14;
+    const winGain = new Float32Array(numWin);
+    for (let w = 0; w < numWin; w++) {
+      const rms = winRms[w];
+      if (rms <= 0.015) {
+        winGain[w] = 1.0;
+      } else {
+        const desired = Math.min(1.48, Math.max(0.86, targetRms / rms));
+        winGain[w] = 1.0 + (desired - 1.0) * 0.65;
+      }
+    }
+
+    for (let i = 0; i < ch.length; i++) {
+      const wFloat = i / winSamples;
+      const w0 = Math.min(numWin - 1, Math.floor(wFloat));
+      const w1 = Math.min(numWin - 1, w0 + 1);
+      const frac = wFloat - w0;
+      const g = winGain[w0] * (1 - frac) + winGain[w1] * frac;
+      ch[i] *= g;
+    }
+  }
+
+  // Gentle saturation/soft-clip (Reel Punch) or clean broadcast peak normalize (Warm Friendly)
+  let peak = 0;
+  for (let i = 0; i < ch.length; i++) {
+    const abs = Math.abs(ch[i]);
+    if (abs > peak) peak = abs;
+  }
+  const makeupGain = isPunch ? 1.18 : 1.0;
+  const targetPeak = isPunch ? 0.95 : 0.86;
+  if (peak > 0.001) {
+    const baseGain = (targetPeak / peak) * makeupGain;
+    for (let i = 0; i < ch.length; i++) {
+      const x = ch[i] * baseGain;
+      ch[i] = isPunch
+        ? Math.abs(x) > 0.88
+          ? Math.sign(x) * (0.88 + 0.075 * Math.tanh((Math.abs(x) - 0.88) / 0.15))
+          : x
+        : Math.max(-0.92, Math.min(0.92, x));
+    }
+  }
+
+  const wavBlob = encodeWavFromAudioBuffer(outBuffer);
   const dataUrl = await blobToDataUrl(wavBlob);
 
-  return {
-    dataUrl,
-    durationSec: rendered.duration,
-    nativeSampleRate,
-    outputSampleRate: targetRate,
-    isUpsampled: targetRate > nativeSampleRate,
-  };
+  return { dataUrl, durationSec: outBuffer.duration };
 }
 
 export interface RenderMixOptions {
@@ -748,23 +556,17 @@ export interface CompactAcousticStats {
   pauseRatio: number;
   openingEnergyRatio: number;
   estimatedPitchHz: number;
-  pitchSpreadHz: number;
   estimatedGender: "Male" | "Female";
-  spectralBrightness: "Warm/Deep" | "Balanced" | "Bright/Crisp";
 }
 
-function estimateVoicedPitchStats(
-  samples: Float32Array,
-  sampleRate: number,
-  overallRms: number
-): { medianHz: number; spreadHz: number } {
+function estimateVoicedPitchHz(samples: Float32Array, sampleRate: number, overallRms: number): number {
   const frameSize = Math.floor(sampleRate * 0.04); // 40ms frame
   const minLag = Math.floor(sampleRate / 320); // 320 Hz max pitch
   const maxLag = Math.floor(sampleRate / 75); // 75 Hz min pitch
   const pitches: number[] = [];
   const step = Math.floor(sampleRate * 0.08); // hop 80ms
 
-  for (let start = 0; start + frameSize < samples.length && pitches.length < 48; start += step) {
+  for (let start = 0; start + frameSize < samples.length && pitches.length < 40; start += step) {
     let energy = 0;
     for (let i = 0; i < frameSize; i++) {
       const s = samples[start + i];
@@ -799,12 +601,9 @@ function estimateVoicedPitchStats(
     }
   }
 
-  if (pitches.length === 0) return { medianHz: 145, spreadHz: 24 };
+  if (pitches.length === 0) return 145;
   pitches.sort((a, b) => a - b);
-  const medianHz = Math.round(pitches[Math.floor(pitches.length / 2)]);
-  const p20 = pitches[Math.floor(pitches.length * 0.2)];
-  const p80 = pitches[Math.floor(pitches.length * 0.8)];
-  return { medianHz, spreadHz: Math.max(6, Math.round(p80 - p20)) };
+  return Math.round(pitches[Math.floor(pitches.length / 2)]);
 }
 
 export async function extractCompactWavForAnalysis(
@@ -877,12 +676,8 @@ export async function extractCompactWavForAnalysis(
     const pauseRatio = silentWins / numWins;
     const onsetRatePerSec = speechTransitions / clipDuration;
     const openingEnergyRatio = rms > 0.001 ? openingRms / rms : 1;
-    const pitchStats = estimateVoicedPitchStats(samples, targetRate, rms);
-    const estimatedPitchHz = pitchStats.medianHz;
-    const pitchSpreadHz = pitchStats.spreadHz;
+    const estimatedPitchHz = estimateVoicedPitchHz(samples, targetRate, rms);
     const estimatedGender: "Male" | "Female" = estimatedPitchHz >= 168 ? "Female" : "Male";
-    const spectralBrightness: "Warm/Deep" | "Balanced" | "Bright/Crisp" =
-      zcrHz > 1400 ? "Bright/Crisp" : zcrHz < 720 ? "Warm/Deep" : "Balanced";
 
     const wavBlob = encodeWavFromAudioBuffer(rendered);
     const wavDataUrl = await new Promise<string>((resolve, reject) => {
@@ -906,9 +701,7 @@ export async function extractCompactWavForAnalysis(
         pauseRatio: Number(pauseRatio.toFixed(2)),
         openingEnergyRatio: Number(openingEnergyRatio.toFixed(2)),
         estimatedPitchHz,
-        pitchSpreadHz,
         estimatedGender,
-        spectralBrightness,
       },
     };
   } catch {

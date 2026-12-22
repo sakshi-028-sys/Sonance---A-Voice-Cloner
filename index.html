@@ -3,21 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#09090b" />
-    <title>Sonance Studio — Browser-Native Voice Cloning & Audio Production</title>
+    <title>Sonance Studio — Voice, MP3 Analysis & Background Music</title>
     <meta
       name="description"
-      content="100% browser-native, API-key-free reference voice cloning, local Whisper audio analysis, multi-track mixing, and procedural studio music production."
+      content="Audio understanding, expressive text-to-speech, background music generation, and semantic audio matching studio."
     />
-    <meta property="og:title" content="Sonance Studio — Browser-Native Voice Cloning & Audio Production" />
+    <meta property="og:title" content="Sonance Studio — Voice, MP3 Analysis & Background Music" />
     <meta
       property="og:description"
-      content="100% browser-native, API-key-free reference voice cloning, local Whisper audio analysis, multi-track mixing, and procedural studio music production."
+      content="Audio understanding, expressive text-to-speech, background music generation, and semantic audio matching studio."
     />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -101,6 +98,39 @@
   </head>
   <body class="bg-[#FAFAFA] text-[#09090B] antialiased selection:bg-[#09090B] selection:text-white">
     <div id="root"></div>
+    <script>
+      (function () {
+        if (typeof window === "undefined") return;
+        try {
+          if ("serviceWorker" in navigator && navigator.serviceWorker.getRegistrations) {
+            navigator.serviceWorker.getRegistrations().then(function (regs) {
+              if (!regs || !regs.length) return;
+              var hadController = Boolean(navigator.serviceWorker.controller);
+              Promise.all(
+                regs.map(function (reg) {
+                  return reg.unregister().catch(function () { return false; });
+                })
+              ).then(function () {
+                if ("caches" in window && window.caches.keys) {
+                  return window.caches.keys().then(function (keys) {
+                    return Promise.all(
+                      keys.map(function (k) {
+                        return window.caches.delete(k).catch(function () { return false; });
+                      })
+                    );
+                  });
+                }
+              }).then(function () {
+                if (hadController && !sessionStorage.getItem("sonance_sw_cleared")) {
+                  sessionStorage.setItem("sonance_sw_cleared", "1");
+                  window.location.reload();
+                }
+              });
+            }).catch(function () {});
+          }
+        } catch (_err) {}
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

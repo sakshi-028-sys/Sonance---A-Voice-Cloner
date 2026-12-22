@@ -1,24 +1,22 @@
 import { useEffect, useRef, useState } from "react";
-import { Mic, Music, Pause, Play, Search, Sliders, Upload, X } from "lucide-react";
-import {
-  STARTER_BLUEPRINTS,
-  type ClonedVoiceProfile,
-  type LibraryItem,
-} from "../types/studio";
-import { fileToBase64, formatDuration, getAudioDataUrl } from "../utils/audioStorage";
+import { ImagePlus, Mic, Music, Pause, Play, RotateCcw, Search, Sliders, Upload, X } from "lucide-react";
+import { HINGLISH_REEL_PRESETS, STARTER_BLUEPRINTS, type LibraryItem, type VoiceStyleProfile } from "../types/studio";
+import { fileToBase64, formatDuration, getAudioDataUrl, stripDataUrlPrefix } from "../utils/audioStorage";
 import { extractCompactWavForAnalysis } from "../utils/audioMixer";
+import { safeFetchJson } from "../utils/apiClient";
 import { generateLocalUnderscoreWav, pickStyleFromPrompt } from "../utils/audioSynth";
 import { WaveformPlayer } from "./WaveformPlayer";
 
 interface SmartSearchViewProps {
   library: LibraryItem[];
-  clonedVoices?: ClonedVoiceProfile[];
+  voiceProfiles: VoiceStyleProfile[];
+  deletedVoiceProfiles: VoiceStyleProfile[];
   preselectedAudioItem?: { item: LibraryItem; dataUrl: string } | null;
   onCacheEmbeddings: (computed: Record<string, number[]>) => void;
   onUseBlueprintPrompt: (prompt: string, bpm?: number) => void;
   onLoadIntoMixer: (item: LibraryItem) => void;
   onUseInVoiceStudio: (item: LibraryItem, audioDataUrl?: string) => void;
-  onUseClonedVoice?: (profile: ClonedVoiceProfile) => void;
+  onUseToneInVoiceStudio: (profile: VoiceStyleProfile, libraryItemId?: string) => void;
 }
 
 interface RankedMatch {
@@ -46,135 +44,66 @@ const QUICK_MATCH_CHIPS = [
   },
 ];
 
-function cosineSimilarity(a: number[], b: number[]): number {
-  const len = Math.min(a.length, b.length);
-  if (len === 0) return 0;
-  let dot = 0;
-  let magA = 0;
-  let magB = 0;
-  for (let i = 0; i < len; i++) {
-    dot += a[i] * b[i];
-    magA += a[i] * a[i];
-    magB += b[i] * b[i];
-  }
-  const denom = Math.sqrt(magA) * Math.sqrt(magB);
-  return denom > 1e-8 ? dot / denom : 0;
-}
-
-function tokenize(input: string): string[] {
-  return input
-    .toLowerCase()
-    .replace(/[^a-z0-9\u0900-\u097f\s]/g, " ")
-    .split(/\s+/)
-    .filter((t) => t.length >= 2);
-}
-
-function buildAcousticVector(stats: {
-  estimatedPitchHz?: number;
-  rms?: number;
-  onsetRatePerSec?: number;
-  pauseRatio?: number;
-  bpm?: number;
-  zcrHz?: number;
-}): number[] {
-  return [
-    Math.min(1, (stats.estimatedPitchHz || 140) / 300),
-    Math.min(1, (stats.rms || 0.1) * 4),
-    Math.min(1, (stats.onsetRatePerSec || 2) / 5),
-    Math.min(1, stats.pauseRatio || 0.2),
-    Math.min(1, (stats.bpm || 96) / 160),
-    Math.min(1, (stats.zcrHz || 1200) / 2500),
-  ];
-}
-
-function computeLocalHybridMatch(
+function computeLocalSmartMatch(
   query: string,
-  queryVector: number[] | null,
   items: LibraryItem[]
 ): RankedMatch[] {
-  const tokens = tokenize(query);
+  const tokens = query
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+
   const bpmMatch = query.match(/(\d{2,3})\s*bpm/i);
   const targetBpm = bpmMatch ? Number(bpmMatch[1]) : null;
 
-  // Build simple IDF weighting across the local catalog
-  const docCount = Math.max(1, items.length);
-  const df = new Map<string, number>();
-  const itemHaystacks = items.map((item) => {
-    const text = [
-      item.title,
-      item.subtitle,
-      item.promptOrTranscript,
-      item.mood || "",
-      item.tags.join(" "),
-      item.bpm ? `${item.bpm} bpm` : "",
-    ]
-      .join(" ")
-      .toLowerCase();
-    for (const tok of new Set(tokens)) {
-      if (text.includes(tok)) {
-        df.set(tok, (df.get(tok) || 0) + 1);
-      }
-    }
-    return text;
-  });
-
   return items
-    .map((item, idx) => {
-      const haystack = itemHaystacks[idx];
+    .map((item) => {
+      const haystack = [
+        item.title,
+        item.subtitle,
+        item.promptOrTranscript,
+        item.mood || "",
+        item.tags.join(" "),
+        item.bpm ? `${item.bpm} bpm` : "",
+      ]
+        .join(" ")
+        .toLowerCase();
+
       const matchedTokens: string[] = [];
-      let weightedHits = 0;
-      let maxPossible = 0;
+      let rawHits = 0;
 
       for (const tok of tokens) {
-        const idf = Math.log(1 + docCount / (1 + (df.get(tok) || 0)));
-        const boost =
-          item.title.toLowerCase().includes(tok) ||
-          item.tags.some((t) => t.toLowerCase().includes(tok))
-            ? 1.5
-            : 1.0;
-        maxPossible += idf;
         if (haystack.includes(tok)) {
           matchedTokens.push(tok);
-          weightedHits += idf * boost;
+          rawHits += item.title.toLowerCase().includes(tok) || item.tags.some((t) => t.toLowerCase().includes(tok))
+            ? 1.5
+            : 1.0;
         }
       }
 
-      const textScore =
-        tokens.length > 0 && maxPossible > 0
-          ? Math.min(1, weightedHits / (maxPossible * 1.15))
-          : 0.45;
-
-      let audioSim: number | null = null;
-      if (queryVector && item.embedding && item.embedding.length >= 4) {
-        audioSim = Math.max(0, cosineSimilarity(queryVector, item.embedding));
-      }
-
-      let score =
-        audioSim !== null && tokens.length > 0
-          ? textScore * 0.48 + audioSim * 0.52
-          : audioSim !== null
-            ? audioSim
-            : textScore;
+      let score = tokens.length > 0 ? Math.min(0.97, 0.22 + (rawHits / Math.max(2, tokens.length)) * 0.72) : 0.5;
 
       if (targetBpm && item.bpm) {
         const diff = Math.abs(targetBpm - item.bpm);
         if (diff <= 10) score = Math.min(0.99, score + 0.14);
-        else if (diff <= 20) score = Math.min(0.96, score + 0.06);
+        else if (diff <= 20) score = Math.min(0.95, score + 0.06);
       }
 
       if (item.hasAudio) {
-        score = Math.min(0.99, score + 0.03);
+        score = Math.min(0.99, score + 0.04);
       }
 
       const reasonParts: string[] = [];
-      if (audioSim !== null) reasonParts.push(`Acoustic ${(audioSim * 100).toFixed(0)}%`);
-      if (matchedTokens.length > 0) reasonParts.push(`Matches: ${matchedTokens.slice(0, 3).join(", ")}`);
+      if (matchedTokens.length > 0) {
+        reasonParts.push(`Matches: ${matchedTokens.slice(0, 3).join(", ")}`);
+      }
       if (item.bpm) reasonParts.push(`${item.bpm} BPM`);
       if (item.mood) reasonParts.push(item.mood.split(",")[0]);
 
       return {
         item,
-        score: Number(Math.max(0, Math.min(0.99, score)).toFixed(4)),
+        score: Number(score.toFixed(4)),
         reason: reasonParts.join(" · ") || item.subtitle,
       };
     })
@@ -183,19 +112,26 @@ function computeLocalHybridMatch(
 
 export function SmartSearchView({
   library,
-  clonedVoices = [],
+  voiceProfiles,
+  deletedVoiceProfiles,
   preselectedAudioItem,
   onCacheEmbeddings,
   onUseBlueprintPrompt,
   onLoadIntoMixer,
   onUseInVoiceStudio,
-  onUseClonedVoice,
+  onUseToneInVoiceStudio,
 }: SmartSearchViewProps) {
   const audioInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
 
   const [queryText, setQueryText] = useState("");
   const [queryAudioName, setQueryAudioName] = useState("");
-  const [queryVector, setQueryVector] = useState<number[] | null>(null);
+  const [queryAudioBase64, setQueryAudioBase64] = useState("");
+  const [queryAudioMime, setQueryAudioMime] = useState("");
+
+  const [queryImagePreview, setQueryImagePreview] = useState("");
+  const [queryImageBase64, setQueryImageBase64] = useState("");
+  const [queryImageMime, setQueryImageMime] = useState("");
 
   const [isSearching, setIsSearching] = useState(false);
   const [matchModeNote, setMatchModeNote] = useState("");
@@ -215,58 +151,174 @@ export function SmartSearchView({
   const [playCommand, setPlayCommand] = useState<{ key: number; action: "play" | "pause" } | null>(
     null
   );
+  const [blueprintEmbeddings, setBlueprintEmbeddings] = useState<Record<string, number[]>>({});
 
-  const clonedVoiceMap = new Map(clonedVoices.map((cv) => [cv.id, cv]));
+  const deletedById = new Map(deletedVoiceProfiles.map((p) => [p.id, p]));
+  const activeById = new Map(voiceProfiles.map((p) => [p.id, p]));
+  const presetById = new Map(HINGLISH_REEL_PRESETS.map((p) => [p.id, p]));
 
-  const clonedVoiceCatalogItems: LibraryItem[] = clonedVoices.map((cv) => ({
-    id: `cloned-ref-${cv.id}`,
-    kind: "voice",
-    title: cv.name,
-    subtitle: `True Cloned Voice · ${cv.languageHint.toUpperCase()} · ${cv.speechDurationSec.toFixed(1)}s speech`,
-    promptOrTranscript: cv.referenceTranscript || cv.sourceFileName,
-    tags: ["voice", "true-clone", cv.languageHint, cv.preferredModel],
-    createdAt: cv.updatedAt || cv.createdAt,
-    durationSec: cv.speechDurationSec,
-    mimeType: "audio/wav",
-    hasAudio: true,
-    clonedVoiceId: cv.id,
-    embedding: cv.speakerConditioning
-      ? buildAcousticVector({
-          estimatedPitchHz: cv.speakerConditioning.estimatedPitchHz,
-          rms: 0.14,
-          onsetRatePerSec: 2.2,
-          pauseRatio: 0.2,
-          bpm: 96,
-          zcrHz: 1100,
-        })
-      : undefined,
-  }));
+  const toneProfileByItemId = new Map<
+    string,
+    { profile: VoiceStyleProfile; isDeleted: boolean; realLibraryItemId?: string }
+  >();
 
-  const allCatalogItems: LibraryItem[] = [
-    ...library,
-    ...clonedVoiceCatalogItems,
-    ...STARTER_BLUEPRINTS,
+  const enrichedLibrary: LibraryItem[] = library.map((item) => {
+    const pid = item.voiceProfileId;
+    const deletedProf = pid ? deletedById.get(pid) : undefined;
+    const activeProf = pid ? activeById.get(pid) : undefined;
+    const presetProf = pid ? presetById.get(pid) : undefined;
+    const resolvedProf = activeProf || deletedProf || presetProf || item.voiceProfileSnapshot;
+    if (resolvedProf) {
+      toneProfileByItemId.set(item.id, {
+        profile: resolvedProf,
+        isDeleted: Boolean(deletedProf && !activeProf) || Boolean(item.voiceProfileSnapshot && pid && !activeProf && !presetProf),
+        realLibraryItemId: item.hasAudio ? item.id : undefined,
+      });
+    }
+    return resolvedProf && !item.voiceProfileSnapshot
+      ? { ...item, voiceProfileSnapshot: resolvedProf }
+      : item;
+  });
+
+  const linkedProfileIds = new Set(
+    library.map((i) => i.voiceProfileId).filter(Boolean) as string[]
+  );
+
+  const toneToCatalogItem = (p: VoiceStyleProfile, isDeleted: boolean): LibraryItem => {
+    const syntheticId = `${isDeleted ? "tone-deleted" : "tone-active"}-${p.id}`;
+    toneProfileByItemId.set(syntheticId, { profile: p, isDeleted });
+    return {
+      id: syntheticId,
+      kind: "voice",
+      title: p.name,
+      subtitle: `${isDeleted ? "Deleted Tone (Recoverable)" : p.isBuiltInPreset ? "Commercial-Safe Preset Tone" : "Saved Cloned Tone"} · ${p.gender} · ${p.closestVoiceLabel || p.closestPrebuiltVoice}${p.similarityScore ? ` · ${p.similarityScore}% match` : ""}`,
+      promptOrTranscript: p.referenceTranscript || p.voiceDesignStyle || p.toneSummary,
+      tags: [
+        "voice",
+        "tone",
+        isDeleted ? "recoverable" : "saved-tone",
+        (p.gender || "male").toLowerCase(),
+        (p.languageMix || "hinglish").toLowerCase(),
+        p.closestPrebuiltVoice.toLowerCase(),
+      ],
+      createdAt: p.createdAt,
+      mimeType: "audio/wav",
+      hasAudio: false,
+      mood: p.toneSummary || p.energyLevel,
+      voiceProfileId: p.id,
+      voiceName: p.closestPrebuiltVoice,
+      voiceProfileSnapshot: p,
+    };
+  };
+
+  const extraToneItems: LibraryItem[] = [
+    ...deletedVoiceProfiles.map((p) => toneToCatalogItem(p, true)),
+    ...voiceProfiles
+      .filter((p) => !linkedProfileIds.has(p.id))
+      .map((p) => toneToCatalogItem(p, false)),
+    ...HINGLISH_REEL_PRESETS
+      .filter((p) => !linkedProfileIds.has(p.id))
+      .map((p) => toneToCatalogItem(p, false)),
   ];
 
-  const runSearch = async (override?: { text?: string; vector?: number[] | null }) => {
-    const qText = override?.text ?? queryText;
-    const qVec = override?.vector !== undefined ? override.vector : queryVector;
+  const allCatalogItems: LibraryItem[] = [
+    ...enrichedLibrary,
+    ...extraToneItems,
+    ...STARTER_BLUEPRINTS.map((bp) =>
+      blueprintEmbeddings[bp.id] ? { ...bp, embedding: blueprintEmbeddings[bp.id] } : bp
+    ),
+  ];
 
-    if (!qText.trim() && !qVec) {
-      setError("Enter a mood or topic, pick a quick preset, or attach a reference MP3 to match.");
+  const runSearch = async (override?: {
+    text?: string;
+    audioBase64?: string;
+    audioMime?: string;
+    imageBase64?: string;
+    imageMime?: string;
+    forceAi?: boolean;
+  }) => {
+    const qText = override?.text ?? queryText;
+    const qAudio = override?.audioBase64 ?? queryAudioBase64;
+    const qAudioMime = override?.audioMime ?? queryAudioMime;
+    const qImg = override?.imageBase64 ?? queryImageBase64;
+    const qImgMime = override?.imageMime ?? queryImageMime;
+    const useAi = Boolean(qAudio || qImg || override?.forceAi);
+
+    if (!qText.trim() && !qAudio && !qImg) {
+      setError("Enter a mood or topic, pick a quick preset, or upload audio/image to match.");
       return;
     }
 
     setError("");
+
+    // Always run instant local match immediately (0 API calls, instant feedback)
+    if (qText.trim() && !useAi) {
+      const localRanked = computeLocalSmartMatch(qText, allCatalogItems);
+      setRankedMatches(localRanked);
+      setMatchModeNote("Matched instantly offline by mood, tags & BPM (0 API quota used)");
+      return;
+    }
+
     setIsSearching(true);
+    setMatchModeNote("");
+
     try {
-      const ranked = computeLocalHybridMatch(qText, qVec, allCatalogItems);
+      const payloadItems = allCatalogItems.map((item) => ({
+        id: item.id,
+        text: `${item.title}. ${item.subtitle}. ${item.promptOrTranscript}. ${item.mood || ""} ${item.tags.join(" ")}`.slice(
+          0,
+          1200
+        ),
+        embedding: item.embedding,
+      }));
+
+      const data = await safeFetchJson<{
+        matches?: Array<{ id: string; score: number }>;
+        computedEmbeddings?: Record<string, number[]>;
+      }>("/api/search/match", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          queryText: qText,
+          queryAudioBase64: qAudio || undefined,
+          queryAudioMimeType: qAudioMime || undefined,
+          queryImageBase64: qImg || undefined,
+          queryImageMimeType: qImgMime || undefined,
+          items: payloadItems,
+        }),
+      });
+
+      if (data.computedEmbeddings && Object.keys(data.computedEmbeddings).length > 0) {
+        onCacheEmbeddings(data.computedEmbeddings);
+        setBlueprintEmbeddings((prev) => ({ ...prev, ...data.computedEmbeddings }));
+      }
+
+      const byId = new Map(allCatalogItems.map((i) => [i.id, i]));
+      const ranked: RankedMatch[] = (data.matches || [])
+        .map((m: { id: string; score: number }) => {
+          const item = byId.get(m.id);
+          return item
+            ? {
+                item,
+                score: m.score,
+                reason: [item.mood?.split(",")[0], item.bpm ? `${item.bpm} BPM` : "", item.kind === "music" ? "BG Bed" : item.kind === "voice" ? "Voice" : ""]
+                  .filter(Boolean)
+                  .join(" · "),
+              }
+            : null;
+        })
+        .filter(Boolean) as RankedMatch[];
+
       setRankedMatches(ranked);
-      setMatchModeNote(
-        qVec
-          ? "Local hybrid TF-IDF + acoustic cosine match (100% on-device)"
-          : "Instant offline TF-IDF match by mood, tags & BPM"
-      );
+      setMatchModeNote("Deep Multimodal AI Match (audio, mood & style similarity)");
+    } catch {
+      // Seamless local fallback if Gemini embedding quota is busy
+      if (qText.trim()) {
+        setRankedMatches(computeLocalSmartMatch(qText, allCatalogItems));
+        setMatchModeNote("Gemini embedding quota busy — matched locally by mood, tags & BPM");
+      } else {
+        setError("Attach a short text mood alongside your audio/image for offline matching, or retry AI Match in a moment.");
+      }
     } finally {
       setIsSearching(false);
     }
@@ -274,57 +326,44 @@ export function SmartSearchView({
 
   useEffect(() => {
     if (preselectedAudioItem) {
+      const { base64, mimeType } = stripDataUrlPrefix(preselectedAudioItem.dataUrl);
       const q = preselectedAudioItem.item.mood || preselectedAudioItem.item.title;
       setQueryText(q);
       setQueryAudioName(preselectedAudioItem.item.title);
-      void (async () => {
-        const compact = await extractCompactWavForAnalysis(preselectedAudioItem.dataUrl, 20).catch(
-          () => null
-        );
-        const vec = compact?.acoustics
-          ? buildAcousticVector({
-              estimatedPitchHz: compact.acoustics.estimatedPitchHz,
-              rms: compact.acoustics.rms,
-              onsetRatePerSec: compact.acoustics.onsetRatePerSec,
-              pauseRatio: compact.acoustics.pauseRatio,
-              bpm: preselectedAudioItem.item.bpm || 96,
-              zcrHz: compact.acoustics.zcrHz,
-            })
-          : null;
-        if (vec && !preselectedAudioItem.item.embedding?.length) {
-          onCacheEmbeddings({ [preselectedAudioItem.item.id]: vec });
-        }
-        setQueryVector(vec);
-        await runSearch({ text: q, vector: vec });
-      })();
+      setQueryAudioBase64(base64);
+      setQueryAudioMime(mimeType);
+      void runSearch({
+        text: q,
+        audioBase64: base64,
+        audioMime: mimeType,
+      });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [preselectedAudioItem]);
 
   const handleAudioQueryPick = async (file?: File) => {
     if (!file) return;
-    setError("");
-    try {
-      const { dataUrl } = await fileToBase64(file);
-      const compact = await extractCompactWavForAnalysis(dataUrl, 20);
-      if (!compact?.acoustics) {
-        setError("Could not extract acoustic signature from that clip.");
-        return;
+    const { base64, dataUrl } = await fileToBase64(file);
+    let finalBase64 = base64;
+    let finalMime = file.type || "audio/mpeg";
+    if (base64.length > 10 * 1024 * 1024) {
+      const compact = await extractCompactWavForAnalysis(dataUrl, 24);
+      if (compact) {
+        finalBase64 = compact.base64;
+        finalMime = compact.mimeType;
       }
-      const vec = buildAcousticVector({
-        estimatedPitchHz: compact.acoustics.estimatedPitchHz,
-        rms: compact.acoustics.rms,
-        onsetRatePerSec: compact.acoustics.onsetRatePerSec,
-        pauseRatio: compact.acoustics.pauseRatio,
-        bpm: 96,
-        zcrHz: compact.acoustics.zcrHz,
-      });
-      setQueryAudioName(file.name);
-      setQueryVector(vec);
-      await runSearch({ text: queryText, vector: vec });
-    } catch {
-      setError("Could not read that reference audio file.");
     }
+    setQueryAudioName(file.name);
+    setQueryAudioBase64(finalBase64);
+    setQueryAudioMime(finalMime);
+  };
+
+  const handleImageQueryPick = async (file?: File) => {
+    if (!file) return;
+    const { base64, dataUrl } = await fileToBase64(file);
+    setQueryImagePreview(dataUrl);
+    setQueryImageBase64(base64);
+    setQueryImageMime(file.type || "image/jpeg");
   };
 
   const handleAudition = async (item: LibraryItem) => {
@@ -340,12 +379,6 @@ export function SmartSearchView({
     setLoadingAuditionId(item.id);
     try {
       let url = previewCacheRef.current.get(item.id) || null;
-      if (!url && item.id.startsWith("cloned-ref-") && item.clonedVoiceId) {
-        const cv = clonedVoiceMap.get(item.clonedVoiceId);
-        if (cv) {
-          url = await getAudioDataUrl(cv.referenceAudioId);
-        }
-      }
       if (!url && item.hasAudio) {
         url = await getAudioDataUrl(item.id);
       }
@@ -362,7 +395,7 @@ export function SmartSearchView({
 
       if (!url) {
         setError(
-          `Saved audio bytes for "${item.title}" were not found in browser storage. Re-upload the original recording to preview or clone its real speaker.`
+          `Saved audio bytes for "${item.title}" were not found in browser storage. Click "Clone / Use Voice" to regenerate audio with this exact tone.`
         );
         return;
       }
@@ -392,7 +425,7 @@ export function SmartSearchView({
         }))
   ).filter(({ item }) => {
     if (kindFilter === "all") return true;
-    if (kindFilter === "library") return item.hasAudio && !item.id.startsWith("cloned-ref-");
+    if (kindFilter === "library") return item.hasAudio;
     if (kindFilter === "voice") return item.kind === "voice" || item.kind === "uploaded";
     if (kindFilter === "music") return item.kind === "music" && item.hasAudio;
     if (kindFilter === "mix") return item.kind === "mix";
@@ -404,10 +437,10 @@ export function SmartSearchView({
     <div className="space-y-8">
       <div className="border-b border-zinc-200 pb-6">
         <h1 className="text-2xl md:text-3xl font-semibold tracking-tight text-zinc-950">
-          Smart Match — Offline Acoustic &amp; Mood Search
+          Smart Match — Find Best BG Music & Voices
         </h1>
         <p className="text-sm text-zinc-600 mt-1.5 max-w-2xl">
-          Rank your saved audio assets, cloned voices, and background music blueprints locally using hybrid TF-IDF and acoustic cosine similarity — zero cloud APIs.
+          Not sure which background track fits your voiceover or reel? Click a mood preset below, describe your scene, or drop a reference audio clip to rank the best matching tracks and load them straight into Studio Mixer.
         </p>
       </div>
 
@@ -421,7 +454,7 @@ export function SmartSearchView({
               type="button"
               onClick={() => {
                 setQueryText(chip.query);
-                void runSearch({ text: chip.query });
+                void runSearch({ text: chip.query, forceAi: false });
               }}
               className="px-3 py-1.5 text-xs font-medium text-zinc-800 bg-zinc-100 hover:bg-zinc-200 rounded-lg transition-colors cursor-pointer"
             >
@@ -439,26 +472,22 @@ export function SmartSearchView({
               onChange={(e) => {
                 const val = e.target.value;
                 setQueryText(val);
-                if (val.trim().length >= 2 || queryVector) {
-                  setRankedMatches(computeLocalHybridMatch(val, queryVector, allCatalogItems));
-                  setMatchModeNote(
-                    queryVector
-                      ? "Local hybrid TF-IDF + acoustic cosine match"
-                      : "Instant offline match by mood, tags & BPM"
-                  );
+                if (val.trim().length >= 2 && !queryAudioBase64 && !queryImageBase64) {
+                  setRankedMatches(computeLocalSmartMatch(val, allCatalogItems));
+                  setMatchModeNote("Instant offline match by mood, tags & BPM");
                 }
               }}
               onKeyDown={(e) => {
                 if (e.key === "Enter") void runSearch();
               }}
-              placeholder="Describe your reel mood, tempo, or voice (e.g. Hinglish comedy reel 95 BPM)..."
+              placeholder="Describe your reel mood, tempo, or topic (e.g. Hinglish comedy reel 95 BPM)..."
               className="w-full pl-10 pr-4 py-2.5 text-sm text-zinc-900 bg-zinc-50 border border-zinc-200 rounded-lg focus:outline-none focus:border-zinc-950"
             />
           </div>
           <button
             type="button"
             disabled={isSearching}
-            onClick={() => void runSearch()}
+            onClick={() => runSearch()}
             className="px-5 py-2.5 text-sm font-medium text-white bg-zinc-950 hover:bg-zinc-800 disabled:opacity-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             {isSearching ? "Matching..." : "Find Matches"}
@@ -479,18 +508,16 @@ export function SmartSearchView({
             type="file"
             accept="audio/*,.mp3,.wav,.m4a,.ogg"
             className="hidden"
-            onChange={(e) => {
-              void handleAudioQueryPick(e.target.files?.[0]);
-              e.target.value = "";
-            }}
+            onChange={(e) => handleAudioQueryPick(e.target.files?.[0])}
           />
-          {queryVector && (
+          {queryAudioBase64 && (
             <button
               type="button"
               aria-label="Clear audio query"
               onClick={() => {
                 setQueryAudioName("");
-                setQueryVector(null);
+                setQueryAudioBase64("");
+                setQueryAudioMime("");
               }}
               className="p-1 text-zinc-400 hover:text-zinc-900 cursor-pointer"
             >
@@ -498,8 +525,46 @@ export function SmartSearchView({
             </button>
           )}
 
+          <button
+            type="button"
+            onClick={() => imageInputRef.current?.click()}
+            className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-zinc-700 bg-zinc-100 hover:bg-zinc-200 rounded-lg transition-colors cursor-pointer"
+          >
+            <ImagePlus className="w-3.5 h-3.5" />
+            {queryImagePreview ? "Mood Image Attached" : "Match by Mood Image"}
+          </button>
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => handleImageQueryPick(e.target.files?.[0])}
+          />
+          {queryImagePreview && (
+            <div className="flex items-center gap-1.5">
+              <img
+                src={queryImagePreview}
+                alt="Query mood"
+                referrerPolicy="no-referrer"
+                className="w-7 h-7 rounded object-cover border border-zinc-200"
+              />
+              <button
+                type="button"
+                aria-label="Clear image query"
+                onClick={() => {
+                  setQueryImagePreview("");
+                  setQueryImageBase64("");
+                  setQueryImageMime("");
+                }}
+                className="p-1 text-zinc-400 hover:text-zinc-900 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           <div className="text-xs text-zinc-500 ml-auto">
-            {matchModeNote || `${allCatalogItems.length} local tracks, clones & blueprints ready`}
+            {matchModeNote || `${allCatalogItems.length} tracks & blueprints ready`}
           </div>
         </div>
       </div>
@@ -530,18 +595,16 @@ export function SmartSearchView({
                 <Mic className="w-3.5 h-3.5" />
                 {auditionItem.kind === "music"
                   ? `Voice Over "${auditionItem.title}"`
-                  : `Clone "${auditionItem.title}" Speaker (True AI)`}
+                  : `Clone "${auditionItem.title}" Voice`}
               </button>
-              {!auditionItem.id.startsWith("cloned-ref-") && (
-                <button
-                  type="button"
-                  onClick={() => onLoadIntoMixer(auditionItem)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-zinc-950 hover:bg-zinc-800 rounded-lg transition-colors cursor-pointer"
-                >
-                  <Sliders className="w-3.5 h-3.5" />
-                  Load in Studio Mixer
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => onLoadIntoMixer(auditionItem)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-zinc-950 hover:bg-zinc-800 rounded-lg transition-colors cursor-pointer"
+              >
+                <Sliders className="w-3.5 h-3.5" />
+                Load in Studio Mixer
+              </button>
               <button
                 type="button"
                 onClick={() =>
@@ -566,7 +629,7 @@ export function SmartSearchView({
           <span>
             {rankedMatches.length > 0
               ? `Best Matches (${displayedRows.length})`
-              : `Your Library, Cloned Voices & Music Blueprints (${displayedRows.length})`}
+              : `Your Library & Ready-to-Render Music Blueprints (${displayedRows.length})`}
           </span>
           <div className="inline-flex flex-wrap items-center gap-1 p-0.5 bg-zinc-100 rounded-md">
             {(
@@ -597,8 +660,9 @@ export function SmartSearchView({
 
         <div className="divide-y divide-zinc-100">
           {displayedRows.map(({ item, score, reason }) => {
-            const isClonedCard = item.id.startsWith("cloned-ref-") && Boolean(item.clonedVoiceId);
-            const cv = isClonedCard && item.clonedVoiceId ? clonedVoiceMap.get(item.clonedVoiceId) : undefined;
+            const toneEntry = toneProfileByItemId.get(item.id);
+            const isRecoverableDeleted = Boolean(toneEntry?.isDeleted);
+            const isToneCard = item.id.startsWith("tone-active-") || item.id.startsWith("tone-deleted-");
 
             return (
               <div
@@ -616,9 +680,11 @@ export function SmartSearchView({
                   ) : (
                     <div
                       className={`w-11 h-11 rounded-lg flex items-center justify-center shrink-0 ${
-                        item.kind === "voice"
-                          ? "bg-orange-50 text-orange-600"
-                          : "bg-zinc-100 text-zinc-600"
+                        isRecoverableDeleted
+                          ? "bg-amber-100 text-amber-700"
+                          : item.kind === "voice"
+                            ? "bg-orange-50 text-orange-600"
+                            : "bg-zinc-100 text-zinc-600"
                       }`}
                     >
                       {item.kind === "voice" ? (
@@ -674,8 +740,8 @@ export function SmartSearchView({
                       <button
                         type="button"
                         onClick={() => {
-                          if (cv && onUseClonedVoice) {
-                            onUseClonedVoice(cv);
+                          if (toneEntry) {
+                            onUseToneInVoiceStudio(toneEntry.profile, item.id);
                           } else {
                             onUseInVoiceStudio(
                               item,
@@ -683,26 +749,49 @@ export function SmartSearchView({
                             );
                           }
                         }}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-orange-600 hover:bg-orange-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                          isRecoverableDeleted
+                            ? "bg-amber-600 hover:bg-amber-700"
+                            : "bg-orange-600 hover:bg-orange-700"
+                        }`}
                       >
-                        <Mic className="w-3.5 h-3.5" />
-                        {cv
-                          ? "Use Cloned Voice"
-                          : item.kind === "music"
-                            ? "Voice Over"
-                            : "Clone Speaker (True AI)"}
+                        {isRecoverableDeleted ? (
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        ) : (
+                          <Mic className="w-3.5 h-3.5" />
+                        )}
+                        {item.kind === "music"
+                          ? "Voice Over"
+                          : isRecoverableDeleted
+                            ? "Recover & Use Voice"
+                            : "Clone / Use Voice"}
                       </button>
-                      {!isClonedCard && (
-                        <button
-                          type="button"
-                          onClick={() => onLoadIntoMixer(item)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-zinc-950 hover:bg-zinc-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-                        >
-                          <Sliders className="w-3.5 h-3.5" />
-                          To Mixer
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => onLoadIntoMixer(item)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-zinc-950 hover:bg-zinc-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Sliders className="w-3.5 h-3.5" />
+                        To Mixer
+                      </button>
                     </>
+                  ) : isToneCard && toneEntry ? (
+                    <button
+                      type="button"
+                      onClick={() => onUseToneInVoiceStudio(toneEntry.profile)}
+                      className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                        isRecoverableDeleted
+                          ? "bg-amber-600 hover:bg-amber-700"
+                          : "bg-orange-600 hover:bg-orange-700"
+                      }`}
+                    >
+                      {isRecoverableDeleted ? (
+                        <RotateCcw className="w-3.5 h-3.5" />
+                      ) : (
+                        <Mic className="w-3.5 h-3.5" />
+                      )}
+                      {isRecoverableDeleted ? "Recover & Use Tone" : "Use Tone in Studio"}
+                    </button>
                   ) : (
                     <>
                       <button
@@ -725,6 +814,20 @@ export function SmartSearchView({
                           : auditionItem?.id === item.id && isAuditionPlaying
                             ? "Pause"
                             : "Play"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (toneEntry) {
+                            onUseToneInVoiceStudio(toneEntry.profile);
+                          } else {
+                            onUseInVoiceStudio(item);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-zinc-800 bg-zinc-100 hover:bg-zinc-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Mic className="w-3.5 h-3.5" />
+                        {isRecoverableDeleted ? "Recover Tone" : "Clone Mood"}
                       </button>
                       <button
                         type="button"

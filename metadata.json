@@ -1,6 +1,6 @@
 {
   "name": "Sonance Studio",
-  "description": "100% browser-native, API-key-free reference voice cloning, local Whisper audio analysis, multi-track mixing, and procedural studio music production.",
+  "description": "Audio understanding, expressive text-to-speech, background music generation, and semantic audio matching studio.",
   "requestFramePermissions": ["microphone"],
-  "majorCapabilities": []
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -5,35 +5,30 @@
 
 import { useEffect, useState } from "react";
 import {
-  inferTrackRole,
-  type ClonedVoiceProfile,
-  type GenerationDiagnostics,
+  HINGLISH_REEL_PRESETS,
   type LibraryItem,
-  type LocalEngineConfig,
   type MixerSettings,
   type StudioTab,
+  type VoiceStyleProfile,
 } from "./types/studio";
 import {
   deleteAudioDataUrl,
   getAudioDataUrl,
-  loadClonedVoiceProfiles,
-  loadDiagnosticsHistory,
+  loadDeletedVoiceProfiles,
   loadLibraryMetadata,
-  loadLocalEngineConfig,
+  loadVoiceProfiles,
   saveAudioDataUrl,
-  saveClonedVoiceProfiles,
-  saveDiagnosticsHistory,
+  saveDeletedVoiceProfiles,
   saveLibraryMetadata,
-  saveLocalEngineConfig,
+  saveVoiceProfiles,
+  stripDataUrlPrefix,
 } from "./utils/audioStorage";
 import { Mp3UnderstandView } from "./components/Mp3UnderstandView";
-import { VoiceStudioView, type SeedTrueClonePayload, type VoiceStudioTab } from "./components/VoiceStudioView";
+import { VoiceStudioView } from "./components/VoiceStudioView";
 import { MusicStudioView } from "./components/MusicStudioView";
 import { MixerStudioView } from "./components/MixerStudioView";
 import { SmartSearchView } from "./components/SmartSearchView";
 import { LibraryDrawer } from "./components/LibraryDrawer";
-import { OfflineIndicator } from "./components/OfflineIndicator";
-import { PWAInstallButton } from "./components/PWAInstallButton";
 
 const NAV_TABS: Array<{ id: StudioTab; label: string }> = [
   { id: "understand", label: "MP3 / MP4" },
@@ -44,16 +39,13 @@ const NAV_TABS: Array<{ id: StudioTab; label: string }> = [
 ];
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<StudioTab>("voice");
+  const [activeTab, setActiveTab] = useState<StudioTab>("understand");
   const [library, setLibrary] = useState<LibraryItem[]>(() => loadLibraryMetadata());
-  const [clonedVoices, setClonedVoices] = useState<ClonedVoiceProfile[]>(() =>
-    loadClonedVoiceProfiles()
+  const [voiceProfiles, setVoiceProfiles] = useState<VoiceStyleProfile[]>(() =>
+    loadVoiceProfiles()
   );
-  const [localEngineConfig, setLocalEngineConfig] = useState<LocalEngineConfig>(() =>
-    loadLocalEngineConfig()
-  );
-  const [diagnosticsHistory, setDiagnosticsHistory] = useState<GenerationDiagnostics[]>(() =>
-    loadDiagnosticsHistory()
+  const [deletedVoiceProfiles, setDeletedVoiceProfiles] = useState<VoiceStyleProfile[]>(() =>
+    loadDeletedVoiceProfiles()
   );
   const [isLibraryOpen, setIsLibraryOpen] = useState(false);
 
@@ -64,12 +56,29 @@ export default function App() {
     item: LibraryItem;
     dataUrl: string;
   } | null>(null);
-  const [seedTrueClone, setSeedTrueClone] = useState<SeedTrueClonePayload | null>(null);
+  const [seedStyleMedia, setSeedStyleMedia] = useState<{
+    base64: string;
+    dataUrl: string;
+    mimeType: string;
+    fileName: string;
+    sourceLibraryItemId?: string;
+    transcriptHint?: string;
+    analysisHint?: {
+      title?: string;
+      mood?: string;
+      energyLevel?: string;
+      speechCadence?: string;
+      keyTextures?: string;
+    };
+  } | null>(null);
   const [seedVoiceDirection, setSeedVoiceDirection] = useState<{
     style?: string;
     script?: string;
     pairedMusicTitle?: string;
-    mode?: VoiceStudioTab;
+    mode?: "style-clone" | "single" | "voice-design";
+    profileId?: string;
+    profileSnapshot?: VoiceStyleProfile;
+    preferredVoiceName?: string;
     title?: string;
     libraryItemId?: string;
     transcriptHint?: string;
@@ -93,16 +102,12 @@ export default function App() {
   }, [library]);
 
   useEffect(() => {
-    saveClonedVoiceProfiles(clonedVoices);
-  }, [clonedVoices]);
+    saveVoiceProfiles(voiceProfiles);
+  }, [voiceProfiles]);
 
   useEffect(() => {
-    saveLocalEngineConfig(localEngineConfig);
-  }, [localEngineConfig]);
-
-  useEffect(() => {
-    saveDiagnosticsHistory(diagnosticsHistory);
-  }, [diagnosticsHistory]);
+    saveDeletedVoiceProfiles(deletedVoiceProfiles);
+  }, [deletedVoiceProfiles]);
 
   const handleAddLibraryItem = async (item: LibraryItem, audioDataUrl?: string) => {
     if (audioDataUrl) {
@@ -121,16 +126,60 @@ export default function App() {
     }));
   };
 
-  const handleSaveClonedVoice = (profile: ClonedVoiceProfile) => {
-    setClonedVoices((prev) => [profile, ...prev.filter((p) => p.id !== profile.id)]);
+  const handleSaveVoiceProfile = (profile: VoiceStyleProfile) => {
+    setVoiceProfiles((prev) => [
+      profile,
+      ...prev.filter((p) => p.id !== profile.id),
+    ]);
+    setDeletedVoiceProfiles((prev) => prev.filter((p) => p.id !== profile.id));
   };
 
-  const handleDeleteClonedVoice = (id: string) => {
-    setClonedVoices((prev) => prev.filter((p) => p.id !== id));
+  const handleDeleteVoiceProfile = (id: string) => {
+    const target = voiceProfiles.find((p) => p.id === id);
+    if (target) {
+      setDeletedVoiceProfiles((prev) => [
+        target,
+        ...prev.filter((p) => p.id !== id),
+      ]);
+    }
+    setVoiceProfiles((prev) => prev.filter((p) => p.id !== id));
   };
 
-  const handleRecordDiagnostic = (entry: GenerationDiagnostics) => {
-    setDiagnosticsHistory((prev) => [entry, ...prev].slice(0, 40));
+  const handleRestoreVoiceProfile = (profile: VoiceStyleProfile) => {
+    setDeletedVoiceProfiles((prev) => prev.filter((p) => p.id !== profile.id));
+    setVoiceProfiles((prev) => [profile, ...prev.filter((p) => p.id !== profile.id)]);
+  };
+
+  const handleUseToneInVoiceStudio = (profile: VoiceStyleProfile, libraryItemId?: string) => {
+    if (!profile.isBuiltInPreset && !voiceProfiles.some((p) => p.id === profile.id)) {
+      handleRestoreVoiceProfile(profile);
+    }
+    setSeedVoiceDirection({
+      profileId: profile.id,
+      profileSnapshot: profile,
+      preferredVoiceName: profile.closestPrebuiltVoice,
+      title: profile.name,
+      style: profile.toneSummary,
+      libraryItemId,
+      transcriptHint: profile.referenceTranscript,
+      mode: "style-clone",
+    });
+    setActiveTab("voice");
+  };
+
+  const handleAttachProfileToLibraryItem = (itemId: string, profile: VoiceStyleProfile) => {
+    setLibrary((prev) =>
+      prev.map((item) =>
+        item.id === itemId
+          ? {
+              ...item,
+              voiceProfileId: profile.id,
+              voiceName: profile.closestPrebuiltVoice,
+              voiceProfileSnapshot: profile,
+            }
+          : item
+      )
+    );
   };
 
   const handleSendToMusic = (prompt: string, bpm?: number, autoGenerate = true) => {
@@ -153,8 +202,7 @@ export default function App() {
   };
 
   const handleLoadIntoMixer = (item: LibraryItem) => {
-    const role = inferTrackRole(item);
-    if (role === "music" || role === "music-mix" || role === "sfx") {
+    if (item.kind === "music") {
       handleSendToMixerMusic(item.id);
     } else {
       handleSendToMixerVoice(item.id);
@@ -166,33 +214,22 @@ export default function App() {
     setActiveTab("search");
   };
 
-  const handleSendMediaToTrueClone = (media: {
+  const handleSendToVoiceStyleClone = (media: {
+    base64: string;
     dataUrl: string;
     mimeType: string;
     fileName: string;
     sourceLibraryItemId?: string;
     transcriptHint?: string;
+    analysisHint?: {
+      title?: string;
+      mood?: string;
+      energyLevel?: string;
+      speechCadence?: string;
+      keyTextures?: string;
+    };
   }) => {
-    setSeedVoiceDirection({ mode: "true-clone" });
-    setSeedTrueClone({
-      nonce: Date.now(),
-      action: "load-library-audio",
-      libraryItemId: media.sourceLibraryItemId,
-      dataUrl: media.dataUrl,
-      fileName: media.fileName,
-      mimeType: media.mimeType || "audio/wav",
-      transcriptHint: media.transcriptHint,
-    });
-    setActiveTab("voice");
-  };
-
-  const handleUseClonedVoice = (cv: ClonedVoiceProfile) => {
-    setSeedVoiceDirection({ mode: "true-clone" });
-    setSeedTrueClone({
-      nonce: Date.now(),
-      action: "load-cloned-profile",
-      clonedVoiceId: cv.id,
-    });
+    setSeedStyleMedia(media);
     setActiveTab("voice");
   };
 
@@ -200,9 +237,8 @@ export default function App() {
     item: LibraryItem,
     audioDataUrlOverride?: string
   ) => {
-    // If user selected a BG music or music-mix track, pre-pair it on Mixer Track 02 and open Voice Studio
-    const itemRole = inferTrackRole(item);
-    if (itemRole === "music" || itemRole === "music-mix" || itemRole === "sfx") {
+    // If user selected a BG music track, pre-pair it on Mixer Track 02 and open Voice Studio ready to voice over it
+    if (item.kind === "music") {
       if (item.hasAudio) {
         setMixerSettings((prev) => ({ ...prev, musicItemId: item.id }));
       }
@@ -211,53 +247,80 @@ export default function App() {
         pairedMusicTitle: item.hasAudio ? item.title : undefined,
         title: item.title,
         libraryItemId: item.hasAudio ? item.id : undefined,
-        mode: "true-clone",
+        mode: "style-clone",
       });
       setActiveTab("voice");
       return;
     }
 
-    // Check if item is linked to a genuine reference-conditioned ClonedVoiceProfile
-    if (item.clonedVoiceId && clonedVoices.some((cv) => cv.id === item.clonedVoiceId)) {
-      setSeedVoiceDirection({ mode: "true-clone" });
-      setSeedTrueClone({
-        nonce: Date.now(),
-        action: "load-cloned-profile",
-        clonedVoiceId: item.clonedVoiceId,
+    // Check if this Library / Smart Match item carries a saved snapshot or recoverable profile ID
+    const knownProfile =
+      voiceProfiles.find((p) => p.id === item.voiceProfileId) ||
+      HINGLISH_REEL_PRESETS.find((p) => p.id === item.voiceProfileId) ||
+      deletedVoiceProfiles.find((p) => p.id === item.voiceProfileId) ||
+      item.voiceProfileSnapshot ||
+      null;
+
+    if (knownProfile) {
+      if (!knownProfile.isBuiltInPreset && !voiceProfiles.some((p) => p.id === knownProfile.id)) {
+        handleRestoreVoiceProfile(knownProfile);
+      }
+      setSeedVoiceDirection({
+        profileId: knownProfile.id,
+        profileSnapshot: knownProfile,
+        preferredVoiceName: item.voiceName || knownProfile.closestPrebuiltVoice,
+        title: item.title,
+        style: item.mood || item.subtitle || item.promptOrTranscript,
+        libraryItemId: item.hasAudio ? item.id : undefined,
+        transcriptHint: item.promptOrTranscript,
+        mode: "style-clone",
       });
       setActiveTab("voice");
       return;
     }
 
-    // Resolve actual reference audio bytes — NEVER substitute preset/catalog voices
     const resolvedUrl =
       audioDataUrlOverride || (item.hasAudio ? await getAudioDataUrl(item.id) : null);
 
     if (resolvedUrl) {
-      setSeedVoiceDirection({ mode: "true-clone" });
-      setSeedTrueClone({
-        nonce: Date.now(),
-        action: "load-library-audio",
-        libraryItemId: item.id,
+      const { base64, mimeType } = stripDataUrlPrefix(resolvedUrl);
+      if (item.hasAudio) {
+        setSeedVoiceDirection({
+          libraryItemId: item.id,
+          mode: "style-clone",
+        });
+      }
+      handleSendToVoiceStyleClone({
+        base64,
         dataUrl: resolvedUrl,
+        mimeType: item.mimeType || mimeType || "audio/wav",
         fileName: item.title,
-        mimeType: item.mimeType || "audio/wav",
+        sourceLibraryItemId: item.id,
         transcriptHint: item.promptOrTranscript,
+        analysisHint: item.analysis
+          ? {
+              title: item.analysis.title,
+              mood: item.analysis.mood,
+              energyLevel: item.analysis.energyLevel,
+              speechCadence: item.analysis.speechCadence,
+              keyTextures: item.analysis.keyTextures,
+            }
+          : item.mood
+            ? { title: item.title, mood: item.mood }
+            : undefined,
       });
-      setActiveTab("voice");
       return;
     }
 
-    // Missing audio bytes -> explicit True Voice Clone error (never preset fallback)
-    setSeedVoiceDirection({ mode: "true-clone" });
-    setSeedTrueClone({
-      nonce: Date.now(),
-      action: "load-library-audio",
-      libraryItemId: item.id,
-      fileName: item.title,
-      mimeType: item.mimeType || "audio/wav",
+    // Fallback when item has no IndexedDB audio bytes or snapshot
+    setSeedVoiceDirection({
+      profileId: item.voiceProfileId,
+      title: item.title,
+      preferredVoiceName: item.voiceName,
+      style: item.mood || item.subtitle || item.promptOrTranscript,
+      libraryItemId: item.hasAudio ? item.id : undefined,
       transcriptHint: item.promptOrTranscript,
-      missingAudioError: `Actual reference audio bytes for "${item.title}" are unavailable in browser storage. Upload the original MP3/WAV to clone its real speaker identity (True Voice Clone never substitutes preset voices).`,
+      mode: "style-clone",
     });
     setActiveTab("voice");
   };
@@ -274,12 +337,12 @@ export default function App() {
     <div className="min-h-screen flex flex-col bg-[#FAFAFA] text-[#09090B]">
       {/* Strict 3-Zone Top Bar */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-xs border-b border-zinc-200">
-        <div className="max-w-[1280px] mx-auto px-6 h-16 flex items-center justify-between gap-6">
+        <div className="max-w-[1280px] mx-auto px-6 h-16 flex items-center justify-between gap-8">
           <a
             href="#top"
             onClick={(e) => {
               e.preventDefault();
-              setActiveTab("voice");
+              setActiveTab("understand");
             }}
             className="font-display text-lg font-bold tracking-tight text-zinc-950 whitespace-nowrap shrink-0"
           >
@@ -309,17 +372,13 @@ export default function App() {
             })}
           </nav>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <OfflineIndicator />
-            <PWAInstallButton />
-            <button
-              type="button"
-              onClick={() => setIsLibraryOpen(true)}
-              className="px-4 py-2 text-xs font-medium text-white bg-zinc-950 hover:bg-zinc-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
-            >
-              Library ({library.length})
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => setIsLibraryOpen(true)}
+            className="px-4 py-2 text-xs font-medium text-white bg-zinc-950 hover:bg-zinc-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+          >
+            Library ({library.length})
+          </button>
         </div>
 
         {/* Mobile Nav Row */}
@@ -354,28 +413,27 @@ export default function App() {
             onSendToMusic={handleSendToMusic}
             onSendToMixerVoice={handleSendToMixerVoice}
             onSearchWithItem={handleSearchWithItem}
-            onSendToTrueVoiceClone={handleSendMediaToTrueClone}
+            onSendToVoiceStyleClone={handleSendToVoiceStyleClone}
           />
         )}
 
         {activeTab === "voice" && (
           <VoiceStudioView
             library={library}
-            clonedVoices={clonedVoices}
-            localEngineConfig={localEngineConfig}
-            diagnosticsHistory={diagnosticsHistory}
-            seedTrueClone={seedTrueClone}
+            voiceProfiles={voiceProfiles}
+            deletedVoiceProfiles={deletedVoiceProfiles}
+            seedStyleMedia={seedStyleMedia}
             seedVoiceDirection={seedVoiceDirection}
-            onClearSeedTrueClone={() => setSeedTrueClone(null)}
+            onClearSeedMedia={() => setSeedStyleMedia(null)}
             onClearSeedDirection={() => setSeedVoiceDirection(null)}
-            onSaveClonedVoice={handleSaveClonedVoice}
-            onDeleteClonedVoice={handleDeleteClonedVoice}
-            onUpdateLocalEngineConfig={setLocalEngineConfig}
-            onRecordDiagnostic={handleRecordDiagnostic}
-            onClearDiagnostics={() => setDiagnosticsHistory([])}
+            onSaveVoiceProfile={handleSaveVoiceProfile}
+            onDeleteVoiceProfile={handleDeleteVoiceProfile}
+            onRestoreVoiceProfile={handleRestoreVoiceProfile}
+            onAttachProfileToLibraryItem={handleAttachProfileToLibraryItem}
             onAddLibraryItem={handleAddLibraryItem}
             onSendToMusic={handleSendToMusic}
             onSendToMixerVoice={handleSendToMixerVoice}
+            onSearchWithItem={handleSearchWithItem}
           />
         )}
 
@@ -385,8 +443,8 @@ export default function App() {
             initialBpm={musicSeedBpm}
             autoGenerateTrigger={musicAutoTrigger}
             library={library}
-            clonedVoices={clonedVoices}
-            localEngineConfig={localEngineConfig}
+            voiceProfiles={voiceProfiles}
+            onSaveVoiceProfile={handleSaveVoiceProfile}
             onAddLibraryItem={handleAddLibraryItem}
             onSendToMixerMusic={handleSendToMixerMusic}
             onSendToMixerPair={(voiceId, musicId) => {
@@ -399,10 +457,6 @@ export default function App() {
             }}
             onSearchWithItem={handleSearchWithItem}
             onUseInVoiceStudio={handleUseItemInVoiceStudio}
-            onOpenTrueVoiceClone={() => {
-              setSeedVoiceDirection({ mode: "true-clone" });
-              setActiveTab("voice");
-            }}
           />
         )}
 
@@ -421,13 +475,14 @@ export default function App() {
         {activeTab === "search" && (
           <SmartSearchView
             library={library}
-            clonedVoices={clonedVoices}
+            voiceProfiles={voiceProfiles}
+            deletedVoiceProfiles={deletedVoiceProfiles}
             preselectedAudioItem={searchSeedAudio}
             onCacheEmbeddings={handleCacheEmbeddings}
             onUseBlueprintPrompt={handleSendToMusic}
             onLoadIntoMixer={handleLoadIntoMixer}
             onUseInVoiceStudio={handleUseItemInVoiceStudio}
-            onUseClonedVoice={handleUseClonedVoice}
+            onUseToneInVoiceStudio={handleUseToneInVoiceStudio}
           />
         )}
       </main>
@@ -435,13 +490,15 @@ export default function App() {
       <LibraryDrawer
         isOpen={isLibraryOpen}
         items={library}
-        clonedVoices={clonedVoices}
+        voiceProfiles={voiceProfiles}
+        deletedVoiceProfiles={deletedVoiceProfiles}
         onClose={() => setIsLibraryOpen(false)}
         onDeleteItem={handleDeleteItem}
         onLoadIntoMixer={handleLoadIntoMixer}
         onSearchSimilar={handleSearchWithItem}
         onUseInVoiceStudio={handleUseItemInVoiceStudio}
-        onUseClonedVoice={handleUseClonedVoice}
+        onUseToneInVoiceStudio={handleUseToneInVoiceStudio}
+        onRestoreVoiceProfile={handleRestoreVoiceProfile}
         onSendToMusic={handleSendToMusic}
       />
     </div>

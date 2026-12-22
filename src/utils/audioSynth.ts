@@ -103,57 +103,6 @@ export function pickStyleFromPrompt(prompt: string): LocalSynthStyle {
   return inferSynthStyleFromPrompt(prompt);
 }
 
-export function suggestBgMusicPromptOffline(
-  scriptText: string,
-  styleHint?: string
-): { prompt: string; bpm: number; style: LocalSynthStyle } {
-  const combined = `${scriptText || ""} ${styleHint || ""}`.toLowerCase();
-  let style: LocalSynthStyle = "reel-groove";
-  let bpm = 96;
-  let prompt =
-    "Warm Rhodes electric piano chords, crisp subtle hi-hat groove, deep soft bass pocket carved for Hinglish and English voiceover";
-
-  if (
-    /mystery|secret|dark|drama|reveal|shock|story|history|crime|truth|twist|fear|intense|trailer/.test(
-      combined
-    )
-  ) {
-    style = "cinematic-tension";
-    bpm = 90;
-    prompt =
-      "Cinematic evolving tension pad with warm bowed strings, deep pulse, and wide midrange carved for dramatic narration";
-  } else if (
-    /tech|money|finance|startup|code|ai|app|sale|growth|fast|energy|hook|viral|boost|hack|profit|business/.test(
-      combined
-    )
-  ) {
-    style = "creator-energy";
-    bpm = 116;
-    prompt =
-      "Upbeat creator pulse with punchy kick, syncopated warm bassline, and crisp pluck arpeggios tailored for fast explainer reels";
-  } else if (
-    /calm|peace|morning|meditat|mind|sleep|nature|soft|poetry|shayari|emotional|love|ambient|gentle|acoustic/.test(
-      combined
-    )
-  ) {
-    style = "acoustic-ambient";
-    bpm = 76;
-    prompt =
-      "Gentle acoustic ambient drift with felt piano plucks and airy harmonic pads leaving spacious room for intimate speech";
-  } else if (
-    /podcast|interview|chat|talk|lesson|guide|tutorial|explain|deep dive|review|conversation|episode/.test(
-      combined
-    )
-  ) {
-    style = "podcast-rhodes";
-    bpm = 84;
-    prompt =
-      "Warm lo-fi Rhodes podcast bed with intimate soft pulse and clean midrange clarity for conversational voiceover";
-  }
-
-  return { prompt, bpm, style };
-}
-
 export function estimateAudioEnergyOffline(buffer: AudioBuffer): {
   estimatedBpm: number;
   suggestedStyle: LocalSynthStyle;
